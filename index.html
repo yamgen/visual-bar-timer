@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self';"
+    />
+    <title>Visual Bar Timer Plus (VBT20)</title>
+    <meta
+      name="description"
+      content="キングジム ビジュアルバータイマー プラス (VBT20) を再現したデスクトップタイマー"
+    />
+  </head>
+  <body>
+    <div id="app" class="vbt-shell" data-body-color="black" data-brightness="2">
+      <!-- 天面操作バー（ハードウェアボタン＋デスクトップユーティリティ） -->
+      <header class="vbt-top-bar" id="top-bar">
+        <div class="vbt-hw-buttons">
+          <button
+            type="button"
+            id="btn-brightness"
+            class="vbt-btn"
+            title="明るさ変更 (B) — バックライト3段階"
+            aria-label="明るさ変更"
+          >
+            <span class="vbt-btn-icon" id="icon-brightness"></span>
+            <span class="vbt-btn-label">明るさ</span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-half"
+            class="vbt-btn"
+            title="計測半分通知 ON/OFF (H)"
+            aria-label="計測半分通知"
+          >
+            <span class="vbt-btn-label">1/2通知</span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-mode"
+            class="vbt-btn"
+            title="モード切替: 通常 ⇄ リピート (M)"
+            aria-label="モード切替"
+          >
+            <span class="vbt-btn-label">モード</span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-reset"
+            class="vbt-btn vbt-btn-reset"
+            title="リセット: 短押し=1つ前へ / 長押し=オールリセット (R / Shift+R)"
+            aria-label="リセット"
+          >
+            <span class="vbt-btn-label">リセット</span>
+            <span class="vbt-hold-bar" id="reset-hold-bar"></span>
+          </button>
+
+          <button
+            type="button"
+            id="btn-start-stop"
+            class="vbt-btn vbt-btn-primary"
+            title="スタート / ストップ / 決定 (Space)"
+            aria-label="スタート・ストップ・決定"
+          >
+            <span class="vbt-btn-label" id="label-start-stop">スタート</span>
+          </button>
+        </div>
+
+        <div class="vbt-top-right">
+          <!-- 3段階音量スライドスイッチ -->
+          <div
+            class="vbt-vol-switch"
+            id="vol-switch"
+            role="radiogroup"
+            aria-label="音量切り替え（大・小・消音）"
+            title="音量切り替え (V)"
+          >
+            <button type="button" class="vbt-vol-opt" data-vol="high" aria-label="音量 大">大</button>
+            <button type="button" class="vbt-vol-opt" data-vol="low" aria-label="音量 小">小</button>
+            <button type="button" class="vbt-vol-opt" data-vol="mute" aria-label="消音">消</button>
+          </div>
+
+          <div class="vbt-win-actions">
+            <button
+              type="button"
+              id="btn-pin"
+              class="vbt-icon-btn"
+              title="常に最前面に表示 (T)"
+              aria-label="常に最前面に表示"
+            ></button>
+            <button
+              type="button"
+              id="btn-settings"
+              class="vbt-icon-btn"
+              title="設定・プリセット"
+              aria-label="設定"
+            ></button>
+            <button
+              type="button"
+              id="btn-minimize"
+              class="vbt-icon-btn"
+              title="システムトレイに最小化"
+              aria-label="トレイに最小化"
+            ></button>
+            <button
+              type="button"
+              id="btn-close"
+              class="vbt-icon-btn vbt-close-btn"
+              title="終了"
+              aria-label="終了"
+            ></button>
+          </div>
+        </div>
+      </header>
+
+      <!-- VBT20 本体筐体 -->
+      <main class="vbt-body" id="vbt-body">
+        <div class="vbt-bezel">
+          <!-- ネガティブ液晶画面 -->
+          <section class="vbt-lcd-glass" id="lcd-glass" aria-live="off">
+            <!-- 左：4色20目盛り液晶 -->
+            <div class="vbt-lcd-left">
+              <div class="vbt-bar-container" id="bar-container"></div>
+              <div class="vbt-brand-strip">
+                <span class="vbt-brand-name">VISUAL BAR TIMER PLUS</span>
+                <span class="vbt-status-hint" id="status-hint">通常計測</span>
+              </div>
+            </div>
+
+            <!-- 仕切り線 -->
+            <div class="vbt-lcd-divider" aria-hidden="true"></div>
+
+            <!-- 右：タイマー液晶（5桁デジタル＋アイコン） -->
+            <div class="vbt-lcd-right" id="lcd-right">
+              <div class="vbt-lcd-top-row">
+                <div class="vbt-phase-badges">
+                  <span class="vbt-phase-badge is-work" id="badge-work" title="作業時間">
+                    <span class="vbt-phase-icon" id="icon-work"></span>
+                    <span>作業</span>
+                  </span>
+                  <span class="vbt-phase-badge is-break" id="badge-break" title="休憩時間">
+                    <span class="vbt-phase-icon" id="icon-break"></span>
+                    <span>休憩</span>
+                  </span>
+                </div>
+                <div class="vbt-repeat-wrap" id="repeat-count-container"></div>
+              </div>
+
+              <div
+                class="vbt-lcd-digits-row"
+                id="digits-container"
+                title="マウスホイールで時間調整 / クリックで分・秒切替"
+              ></div>
+
+              <div class="vbt-lcd-bottom-row">
+                <span class="vbt-mode-pill" id="mode-indicator">通常</span>
+                <div class="vbt-status-icons">
+                  <span class="vbt-lcd-icon is-half" id="lcd-icon-half" title="計測半分通知 ON">
+                    <span id="icon-half-svg"></span>
+                    <span class="vbt-lcd-icon-txt">1/2</span>
+                  </span>
+                  <span class="vbt-lcd-icon is-mute" id="lcd-icon-mute" title="消音中">
+                    <span id="icon-mute-svg"></span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- 右側面 時間設定ロータリーダイヤル -->
+          <aside class="vbt-dial-housing">
+            <button
+              type="button"
+              id="vbt-dial"
+              class="vbt-dial"
+              title="回す(ホイール/上下ドラッグ): 時間・リピート数設定 / 押す(クリック): 分⇄秒切替"
+              aria-label="時間設定ダイヤル"
+            >
+              <span class="vbt-dial-knurl" id="dial-knurl"></span>
+              <span class="vbt-dial-unit-badge" id="dial-unit-badge">秒</span>
+            </button>
+          </aside>
+        </div>
+
+        <!-- インライン設定オーバーレイ（横長ウィンドウにぴったり収まる設計） -->
+        <div class="vbt-settings-overlay" id="settings-overlay" hidden>
+          <div class="vbt-settings-grid">
+            <div class="vbt-settings-col">
+              <div class="vbt-settings-title">外観・表示</div>
+              <div class="vbt-setting-row">
+                <span>本体カラー</span>
+                <div class="vbt-seg-control">
+                  <button type="button" class="vbt-seg-btn" id="opt-color-black" data-color="black">クロ</button>
+                  <button type="button" class="vbt-seg-btn" id="opt-color-white" data-color="white">シロ</button>
+                </div>
+              </div>
+              <label class="vbt-check-row">
+                <input type="checkbox" id="chk-compact" />
+                <span>ミニマル表示（操作バーを自動隠し）</span>
+              </label>
+              <label class="vbt-check-row">
+                <input type="checkbox" id="chk-ontop" />
+                <span>常に最前面に表示 (T)</span>
+              </label>
+            </div>
+
+            <div class="vbt-settings-col">
+              <div class="vbt-settings-title">通知（Windows）</div>
+              <label class="vbt-check-row">
+                <input type="checkbox" id="chk-os-notify" />
+                <span>完了・切替時にデスクトップ通知</span>
+              </label>
+              <label class="vbt-check-row">
+                <input type="checkbox" id="chk-flash" />
+                <span>完了時にタスクバーを点滅</span>
+              </label>
+              <div class="vbt-shortcut-note">
+                Space:開始/停止 · ↑↓:時間 · ←→:分/秒 · M:モード · R:リセット
+              </div>
+            </div>
+
+            <div class="vbt-settings-col">
+              <div class="vbt-settings-title">クイックプリセット</div>
+              <div class="vbt-preset-list">
+                <button type="button" class="vbt-preset-btn" id="preset-pomodoro">ポモドーロ 25/5×4</button>
+                <button type="button" class="vbt-preset-btn" id="preset-60m">通常 60分</button>
+                <button type="button" class="vbt-preset-btn" id="preset-25m">通常 25分</button>
+                <button type="button" class="vbt-preset-btn" id="preset-15m">通常 15分</button>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              class="vbt-settings-close"
+              id="btn-settings-close"
+              aria-label="設定を閉じる"
+            >
+              閉じる
+            </button>
+          </div>
+        </div>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

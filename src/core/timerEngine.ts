@@ -1,0 +1,1048 @@
+import { computeCountdownBars, computeCountupBars, splitMinutesSeconds } from './barMath';
+import {
+  ALARM_COMPLETE_MS,
+  ALARM_PHASE_SWITCH_MS,
+  BrightnessLevel,
+  Clock,
+  DialUnit,
+  EngineEvent,
+  MAX_COUNTDOWN_SECONDS,
+  MAX_COUNTUP_SECONDS,
+  MAX_REPEAT_COUNT,
+  MIN_REPEAT_COUNT,
+  PersistedTimerState,
+  RepeatPhase,
+  TimerMode,
+  TimerSnapshot,
+  TimerStateKind,
+  TOTAL_BARS,
+  VolumeLevel,
+} from './types';
+
+export type EngineListener = (event: EngineEvent) => void;
+
+export const DEFAULT_PERSISTED_TIMER_STATE: PersistedTimerState = {
+  mode: 'normal',
+  normalSetSeconds: 0,
+  repeatWorkSeconds: 0,
+  repeatBreakSeconds: 0,
+  repeatCount: 1,
+  repeatConfigured: false,
+  halfNotifyEnabled: false,
+  volume: 'low',
+  brightness: 2,
+};
+
+function sanitizeCountdownSeconds(val: unknown): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 0;
+  const clamped = Math.max(0, Math.min(MAX_COUNTDOWN_SECONDS, Math.floor(val)));
+  return Math.floor(clamped / 10) * 10;
+}
+
+function sanitizeRepeatCount(val: unknown): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return MIN_REPEAT_COUNT;
+  return Math.max(MIN_REPEAT_COUNT, Math.min(MAX_REPEAT_COUNT, Math.floor(val)));
+}
+
+function sanitizeVolume(val: unknown): VolumeLevel {
+  return val === 'high' || val === 'low' || val === 'mute' ? val : 'low';
+}
+
+function sanitizeBrightness(val: unknown): BrightnessLevel {
+  return val === 1 || val === 2 || val === 3 ? val : 2;
+}
+
+function sanitizeMode(val: unknown): TimerMode {
+  return val === 'repeat' ? 'repeat' : 'normal';
+}
+
+export class TimerEngine {
+  private readonly clock: Clock;
+  private readonly listeners = new Set<EngineListener>();
+
+  // 永続化対象の状態
+  private mode: TimerMode = 'normal';
+  private normalSetSeconds = 0;
+  private repeatWorkSeconds = 0;
+  private repeatBreakSeconds = 0;
+  private repeatCount = 1;
+  private repeatConfigured = false;
+  private halfNotifyEnabled = false;
+  private volume: VolumeLevel = 'low';
+  private brightness: BrightnessLevel = 2;
+
+  // ランタイム状態
+  private state: TimerStateKind = 'normal-idle';
+  private dialUnit: DialUnit = 'seconds';
+
+  // 単調クロック計測管理
+  private runStartAtMs = 0;
+  private phaseTotalMs = 0;
+  private accumulatedElapsedMs = 0;
+  private halfNotified = false;
+
+  // リピート実行時コンテキスト
+  private remainingRepeatCount = 1;
+  private activeRepeatPhase: RepeatPhase = 'work';
+  private nextRepeatPhaseAfterAlarm: RepeatPhase = 'break';
+
+  // アラーム管理
+  private alarmStartAtMs = 0;
+  private alarmDurationMs = 0;
+
+  constructor(
+    initial?: Partial<PersistedTimerState>,
+    clock: Clock = { now: () => performance.now() },
+  ) {
+    this.clock = clock;
+    if (initial) {
+      this.mode = sanitizeMode(initial.mode);
+      this.normalSetSeconds = sanitizeCountdownSeconds(initial.normalSetSeconds);
+      this.repeatWorkSeconds = sanitizeCountdownSeconds(initial.repeatWorkSeconds);
+      this.repeatBreakSeconds = sanitizeCountdownSeconds(initial.repeatBreakSeconds);
+      this.repeatCount = sanitizeRepeatCount(initial.repeatCount);
+      this.repeatConfigured =
+        Boolean(initial.repeatConfigured) &&
+        this.repeatWorkSeconds >= 10 &&
+        this.repeatBreakSeconds >= 10;
+      this.halfNotifyEnabled = Boolean(initial.halfNotifyEnabled);
+      this.volume = sanitizeVolume(initial.volume);
+      this.brightness = sanitizeBrightness(initial.brightness);
+    }
+    this.syncIdleStateForMode();
+  }
+
+  public subscribe(listener: EngineListener): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(event: EngineEvent): void {
+    for (const listener of this.listeners) {
+      listener(event);
+    }
+  }
+
+  public getPersistedState(): PersistedTimerState {
+    return {
+      mode: this.mode,
+      normalSetSeconds: this.normalSetSeconds,
+      repeatWorkSeconds: this.repeatWorkSeconds,
+      repeatBreakSeconds: this.repeatBreakSeconds,
+      repeatCount: this.repeatCount,
+      repeatConfigured: this.repeatConfigured,
+      halfNotifyEnabled: this.halfNotifyEnabled,
+      volume: this.volume,
+      brightness: this.brightness,
+    };
+  }
+
+  private syncIdleStateForMode(): void {
+    this.dialUnit = 'seconds';
+    this.accumulatedElapsedMs = 0;
+    this.halfNotified = false;
+    if (this.mode === 'normal') {
+      this.state = this.normalSetSeconds > 0 ? 'normal-set' : 'normal-idle';
+    } else {
+      if (this.repeatConfigured && this.repeatWorkSeconds >= 10 && this.repeatBreakSeconds >= 10) {
+        this.state = 'repeat-ready';
+        this.remainingRepeatCount = this.repeatCount;
+        this.activeRepeatPhase = 'work';
+      } else {
+        this.state = 'repeat-init';
+        this.repeatWorkSeconds = 0;
+        this.repeatBreakSeconds = 0;
+        this.repeatCount = 1;
+        this.repeatConfigured = false;
+      }
+    }
+  }
+
+  public canSwitchMode(): boolean {
+    return (
+      this.state === 'normal-idle' ||
+      this.state === 'normal-set' ||
+      this.state === 'repeat-init' ||
+      this.state === 'repeat-ready'
+    );
+  }
+
+  public pressMode(): boolean {
+    if (!this.canSwitchMode()) {
+      return false;
+    }
+    this.mode = this.mode === 'normal' ? 'repeat' : 'normal';
+    this.syncIdleStateForMode();
+    this.emit({ type: 'button-beep' });
+    return true;
+  }
+
+  public pressBrightness(): BrightnessLevel {
+    // 1 -> 2 -> 3 -> 1
+    this.brightness = this.brightness === 3 ? 1 : ((this.brightness + 1) as BrightnessLevel);
+    this.emit({ type: 'button-beep' });
+    return this.brightness;
+  }
+
+  public pressHalfNotify(): boolean {
+    this.halfNotifyEnabled = !this.halfNotifyEnabled;
+    this.emit({ type: 'button-beep' });
+    return this.halfNotifyEnabled;
+  }
+
+  public setVolume(next: VolumeLevel): void {
+    if (this.volume === next) return;
+    this.volume = next;
+    if (next !== 'mute') {
+      this.emit({ type: 'volume-sample', volume: next });
+    }
+  }
+
+  public cycleVolume(): VolumeLevel {
+    const order: VolumeLevel[] = ['high', 'low', 'mute'];
+    const idx = order.indexOf(this.volume);
+    const next = order[(idx + 1) % order.length];
+    this.setVolume(next);
+    return next;
+  }
+
+  /**
+   * 時間設定ダイヤルの押し込み操作（「秒」⇄「分」の位切替）
+   */
+  public pressDialPush(): boolean {
+    if (
+      this.state === 'normal-idle' ||
+      this.state === 'normal-set' ||
+      this.state === 'repeat-init' ||
+      this.state === 'repeat-set-work' ||
+      this.state === 'repeat-set-break'
+    ) {
+      this.dialUnit = this.dialUnit === 'seconds' ? 'minutes' : 'seconds';
+      this.emit({ type: 'button-beep' });
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * 時間設定ダイヤルの回転操作（steps > 0: 時計回り増加 / steps < 0: 反時計回り減少）
+   */
+  public rotateDial(steps: number): boolean {
+    if (steps === 0) return false;
+    const dir = steps > 0 ? 1 : -1;
+    const count = Math.abs(Math.trunc(steps));
+
+    if (this.state === 'normal-idle' || this.state === 'normal-set') {
+      let sec = this.normalSetSeconds;
+      for (let i = 0; i < count; i++) {
+        sec = this.stepTimeSeconds(sec, dir);
+      }
+      this.normalSetSeconds = sec;
+      this.state = this.normalSetSeconds > 0 ? 'normal-set' : 'normal-idle';
+      this.emit({ type: 'button-beep' });
+      return true;
+    }
+
+    if (this.state === 'repeat-init' || this.state === 'repeat-set-work') {
+      let sec = this.repeatWorkSeconds;
+      for (let i = 0; i < count; i++) {
+        sec = this.stepTimeSeconds(sec, dir);
+      }
+      this.repeatWorkSeconds = sec;
+      this.repeatConfigured = false;
+      this.state = 'repeat-set-work';
+      this.emit({ type: 'button-beep' });
+      return true;
+    }
+
+    if (this.state === 'repeat-set-break') {
+      let sec = this.repeatBreakSeconds;
+      for (let i = 0; i < count; i++) {
+        sec = this.stepTimeSeconds(sec, dir);
+      }
+      this.repeatBreakSeconds = sec;
+      this.emit({ type: 'button-beep' });
+      return true;
+    }
+
+    if (this.state === 'repeat-set-count') {
+      let c = this.repeatCount;
+      for (let i = 0; i < count; i++) {
+        c += dir;
+        if (c > MAX_REPEAT_COUNT) c = MIN_REPEAT_COUNT;
+        if (c < MIN_REPEAT_COUNT) c = MAX_REPEAT_COUNT;
+      }
+      this.repeatCount = c;
+      this.emit({ type: 'button-beep' });
+      return true;
+    }
+
+    return false;
+  }
+
+  /**
+   * デスクトップ補助：通常モードの時間を直接設定（プリセットや数値入力用）
+   */
+  public setNormalTimeDirectly(seconds: number): boolean {
+    if (this.state !== 'normal-idle' && this.state !== 'normal-set') {
+      return false;
+    }
+    this.normalSetSeconds = sanitizeCountdownSeconds(seconds);
+    this.state = this.normalSetSeconds > 0 ? 'normal-set' : 'normal-idle';
+    this.emit({ type: 'button-beep' });
+    return true;
+  }
+
+  /**
+   * デスクトップ補助：リピートモードのプリセット（例: ポモドーロ 25分/5分×4回）を一括適用
+   */
+  public applyRepeatPreset(workSeconds: number, breakSeconds: number, count: number): boolean {
+    if (!this.canSwitchMode()) {
+      return false;
+    }
+    const w = sanitizeCountdownSeconds(workSeconds);
+    const b = sanitizeCountdownSeconds(breakSeconds);
+    const c = sanitizeRepeatCount(count);
+    if (w < 10 || b < 10) return false;
+
+    this.mode = 'repeat';
+    this.repeatWorkSeconds = w;
+    this.repeatBreakSeconds = b;
+    this.repeatCount = c;
+    this.repeatConfigured = true;
+    this.syncIdleStateForMode();
+    this.emit({ type: 'button-beep' });
+    return true;
+  }
+
+  private stepTimeSeconds(current: number, dir: 1 | -1): number {
+    if (this.dialUnit === 'seconds') {
+      if (dir > 0) {
+        const next = current + 10;
+        return next > MAX_COUNTDOWN_SECONDS ? 0 : next;
+      }
+      // 00M00S から反時計回りで 199M50S にラップアラウンド（実機VBT20仕様）
+      if (current === 0) {
+        return MAX_COUNTDOWN_SECONDS;
+      }
+      return Math.max(0, current - 10);
+    }
+
+    // 分の位を設定（0..199分を循環、秒の位は維持）
+    const mins = Math.floor(current / 60);
+    const secs = current % 60;
+    let nextMins = mins + dir;
+    if (nextMins > 199) {
+      nextMins = 0;
+    } else if (nextMins < 0) {
+      nextMins = 199;
+      // 00M00Sから逆回転した場合は199M50Sにせず199M00S（分単位の直感性）、
+      // 秒の位が0のまま199分へ。
+    }
+    return nextMins * 60 + secs;
+  }
+
+  /**
+   * スタート / ストップ（決定）ボタン押下
+   */
+  public pressStartStop(): boolean {
+    const now = this.clock.now();
+
+    switch (this.state) {
+      // --- 通常モード ---
+      case 'normal-idle': {
+        // 00M00S からスタート → カウントアップ開始
+        this.state = 'normal-countup-run';
+        this.runStartAtMs = now;
+        this.accumulatedElapsedMs = 0;
+        this.phaseTotalMs = MAX_COUNTUP_SECONDS * 1000;
+        this.halfNotified = false;
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'normal-set': {
+        // 設定時間からカウントダウン開始
+        this.state = 'normal-countdown-run';
+        this.runStartAtMs = now;
+        this.accumulatedElapsedMs = 0;
+        this.phaseTotalMs = this.normalSetSeconds * 1000;
+        this.halfNotified = false;
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'normal-countdown-run': {
+        this.accumulatedElapsedMs += Math.max(0, now - this.runStartAtMs);
+        this.state = 'normal-countdown-pause';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'normal-countdown-pause': {
+        this.runStartAtMs = now;
+        this.state = 'normal-countdown-run';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'normal-countup-run': {
+        this.accumulatedElapsedMs += Math.max(0, now - this.runStartAtMs);
+        this.state = 'normal-countup-pause';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'normal-countup-pause': {
+        this.runStartAtMs = now;
+        this.state = 'normal-countup-run';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'normal-alarm-cd': {
+        this.emit({ type: 'alarm-stop' });
+        this.state = 'normal-set';
+        this.accumulatedElapsedMs = 0;
+        this.halfNotified = false;
+        return true;
+      }
+
+      case 'normal-alarm-cu': {
+        this.emit({ type: 'alarm-stop' });
+        this.state = 'normal-idle';
+        this.normalSetSeconds = 0;
+        this.accumulatedElapsedMs = 0;
+        return true;
+      }
+
+      // --- リピートモード ---
+      case 'repeat-init': {
+        // 作業時間が 00M00S のままでは開始・決定不可
+        return false;
+      }
+
+      case 'repeat-set-work': {
+        if (this.repeatWorkSeconds < 10) {
+          return false;
+        }
+        this.state = 'repeat-set-break';
+        this.dialUnit = 'seconds';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-set-break': {
+        if (this.repeatBreakSeconds < 10) {
+          return false;
+        }
+        this.state = 'repeat-set-count';
+        if (this.repeatCount < MIN_REPEAT_COUNT) {
+          this.repeatCount = MIN_REPEAT_COUNT;
+        }
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-set-count': {
+        this.repeatConfigured = true;
+        this.remainingRepeatCount = this.repeatCount;
+        this.activeRepeatPhase = 'work';
+        this.state = 'repeat-ready';
+        this.dialUnit = 'seconds';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-ready': {
+        this.remainingRepeatCount = this.repeatCount;
+        this.startRepeatPhase('work', now);
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-work-run':
+      case 'repeat-break-run': {
+        this.accumulatedElapsedMs += Math.max(0, now - this.runStartAtMs);
+        this.state = 'repeat-pause';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-pause': {
+        this.runStartAtMs = now;
+        this.state = this.activeRepeatPhase === 'work' ? 'repeat-work-run' : 'repeat-break-run';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-phase-alarm': {
+        // 切替アラーム中に押下された場合はアラームを止めて即座に次フェーズを開始
+        this.emit({ type: 'alarm-stop' });
+        this.advanceAfterPhaseAlarm(now);
+        return true;
+      }
+
+      case 'repeat-done-alarm': {
+        this.emit({ type: 'alarm-stop' });
+        this.state = 'repeat-ready';
+        this.remainingRepeatCount = this.repeatCount;
+        this.activeRepeatPhase = 'work';
+        this.accumulatedElapsedMs = 0;
+        this.halfNotified = false;
+        return true;
+      }
+    }
+  }
+
+  /**
+   * リセットボタン短押し
+   * - 通常モード: 初期画面 (00M00S) へ戻る（計測中は無効または一時停止後にリセット、実機同様に計測中も誤操作防止で一時停止後を基本としつつ停止・アラーム時はリセット可）
+   * - リピートモード: 1つ前の操作画面に戻る
+   */
+  public pressReset(): boolean {
+    switch (this.state) {
+      case 'normal-set':
+      case 'normal-countdown-pause':
+      case 'normal-countup-pause': {
+        this.normalSetSeconds = 0;
+        this.accumulatedElapsedMs = 0;
+        this.halfNotified = false;
+        this.dialUnit = 'seconds';
+        this.state = 'normal-idle';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'normal-alarm-cd':
+      case 'normal-alarm-cu': {
+        this.emit({ type: 'alarm-stop' });
+        this.normalSetSeconds = 0;
+        this.accumulatedElapsedMs = 0;
+        this.halfNotified = false;
+        this.dialUnit = 'seconds';
+        this.state = 'normal-idle';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-set-work': {
+        this.repeatWorkSeconds = 0;
+        this.dialUnit = 'seconds';
+        this.state = 'repeat-init';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-set-break': {
+        this.repeatBreakSeconds = 0;
+        this.dialUnit = 'seconds';
+        this.state = 'repeat-set-work';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-set-count': {
+        this.repeatCount = 1;
+        this.dialUnit = 'seconds';
+        this.state = 'repeat-set-break';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-ready': {
+        // 一つ前の操作画面（リピート数設定画面）に戻る
+        this.repeatConfigured = false;
+        this.state = 'repeat-set-count';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-pause': {
+        // 計測一時停止中 → 計測直前の設定確定画面に戻る
+        this.state = 'repeat-ready';
+        this.remainingRepeatCount = this.repeatCount;
+        this.activeRepeatPhase = 'work';
+        this.accumulatedElapsedMs = 0;
+        this.halfNotified = false;
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'repeat-done-alarm': {
+        this.emit({ type: 'alarm-stop' });
+        this.state = 'repeat-ready';
+        this.remainingRepeatCount = this.repeatCount;
+        this.activeRepeatPhase = 'work';
+        this.accumulatedElapsedMs = 0;
+        this.halfNotified = false;
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      default:
+        return false;
+    }
+  }
+
+  /**
+   * リセットボタン長押し（オールリセット）
+   * - リピートモードのどこからでも初期画面（作業時間 00M00S）に戻る
+   * - 通常モードでは通常の初期画面へリセット
+   */
+  public pressAllReset(): boolean {
+    if (this.mode === 'normal') {
+      if (this.state === 'normal-countdown-run' || this.state === 'normal-countup-run') {
+        return false;
+      }
+      if (this.state === 'normal-alarm-cd' || this.state === 'normal-alarm-cu') {
+        this.emit({ type: 'alarm-stop' });
+      }
+      this.normalSetSeconds = 0;
+      this.accumulatedElapsedMs = 0;
+      this.halfNotified = false;
+      this.dialUnit = 'seconds';
+      this.state = 'normal-idle';
+      this.emit({ type: 'button-beep' });
+      return true;
+    }
+
+    // リピートモードの計測中以外でオールリセット
+    if (
+      this.state === 'repeat-work-run' ||
+      this.state === 'repeat-break-run' ||
+      this.state === 'repeat-phase-alarm'
+    ) {
+      return false;
+    }
+    if (this.state === 'repeat-done-alarm') {
+      this.emit({ type: 'alarm-stop' });
+    }
+    this.repeatWorkSeconds = 0;
+    this.repeatBreakSeconds = 0;
+    this.repeatCount = 1;
+    this.repeatConfigured = false;
+    this.remainingRepeatCount = 1;
+    this.activeRepeatPhase = 'work';
+    this.accumulatedElapsedMs = 0;
+    this.halfNotified = false;
+    this.dialUnit = 'seconds';
+    this.state = 'repeat-init';
+    this.emit({ type: 'button-beep' });
+    return true;
+  }
+
+  private startRepeatPhase(phase: RepeatPhase, now: number): void {
+    this.activeRepeatPhase = phase;
+    this.runStartAtMs = now;
+    this.accumulatedElapsedMs = 0;
+    this.halfNotified = false;
+    this.phaseTotalMs =
+      (phase === 'work' ? this.repeatWorkSeconds : this.repeatBreakSeconds) * 1000;
+    this.state = phase === 'work' ? 'repeat-work-run' : 'repeat-break-run';
+  }
+
+  private advanceAfterPhaseAlarm(now: number): void {
+    if (this.nextRepeatPhaseAfterAlarm === 'work') {
+      // 休憩が終わって次の作業時間へ進むときに残りリピート数を1減算
+      this.remainingRepeatCount = Math.max(1, this.remainingRepeatCount - 1);
+    }
+    this.startRepeatPhase(this.nextRepeatPhaseAfterAlarm, now);
+  }
+
+  /**
+   * 周期ティック更新（requestAnimationFrame や setInterval から呼び出す）
+   * 単調クロックとの差分によりドリフトゼロで状態遷移・イベント発火を行う。
+   */
+  public tick(): void {
+    const now = this.clock.now();
+
+    switch (this.state) {
+      case 'normal-countdown-run': {
+        const elapsed = this.getCurrentElapsedMs(now);
+        const remaining = Math.max(0, this.phaseTotalMs - elapsed);
+
+        this.checkHalfNotify(remaining, 'normal');
+
+        if (remaining <= 0) {
+          this.state = 'normal-alarm-cd';
+          this.alarmStartAtMs = now;
+          this.alarmDurationMs = ALARM_COMPLETE_MS;
+          this.emit({
+            type: 'alarm-start',
+            kind: 'complete',
+            durationMs: ALARM_COMPLETE_MS,
+            title: 'タイマー完了',
+            body: '設定したカウントダウンが終了しました。',
+          });
+        }
+        break;
+      }
+
+      case 'normal-countup-run': {
+        const elapsed = this.getCurrentElapsedMs(now);
+        const maxMs = MAX_COUNTUP_SECONDS * 1000;
+        if (elapsed >= maxMs) {
+          this.accumulatedElapsedMs = maxMs;
+          this.state = 'normal-alarm-cu';
+          this.alarmStartAtMs = now;
+          this.alarmDurationMs = ALARM_COMPLETE_MS;
+          this.emit({
+            type: 'alarm-start',
+            kind: 'complete',
+            durationMs: ALARM_COMPLETE_MS,
+            title: 'カウントアップ上限到達',
+            body: '最大計測時間（199分59秒）に達しました。',
+          });
+        }
+        break;
+      }
+
+      case 'normal-alarm-cd': {
+        if (now - this.alarmStartAtMs >= this.alarmDurationMs) {
+          this.emit({ type: 'alarm-stop' });
+          this.state = 'normal-set';
+          this.accumulatedElapsedMs = 0;
+          this.halfNotified = false;
+        }
+        break;
+      }
+
+      case 'normal-alarm-cu': {
+        if (now - this.alarmStartAtMs >= this.alarmDurationMs) {
+          this.emit({ type: 'alarm-stop' });
+          this.state = 'normal-idle';
+          this.normalSetSeconds = 0;
+          this.accumulatedElapsedMs = 0;
+        }
+        break;
+      }
+
+      case 'repeat-work-run': {
+        const elapsed = this.getCurrentElapsedMs(now);
+        const remaining = Math.max(0, this.phaseTotalMs - elapsed);
+
+        this.checkHalfNotify(remaining, 'work');
+
+        if (remaining <= 0) {
+          if (this.remainingRepeatCount <= 1) {
+            // 最後の作業時間で全リピート完了（実機仕様）
+            this.state = 'repeat-done-alarm';
+            this.alarmStartAtMs = now;
+            this.alarmDurationMs = ALARM_COMPLETE_MS;
+            this.emit({
+              type: 'alarm-start',
+              kind: 'complete',
+              durationMs: ALARM_COMPLETE_MS,
+              title: 'リピート計測完了',
+              body: `すべての作業（${this.repeatCount}回）が完了しました。`,
+            });
+          } else {
+            // 作業 → 休憩へ切り替わり（約3秒アラーム）
+            this.state = 'repeat-phase-alarm';
+            this.nextRepeatPhaseAfterAlarm = 'break';
+            this.alarmStartAtMs = now;
+            this.alarmDurationMs = ALARM_PHASE_SWITCH_MS;
+            this.emit({
+              type: 'alarm-start',
+              kind: 'phase-switch',
+              durationMs: ALARM_PHASE_SWITCH_MS,
+              title: '作業時間終了 → 休憩時間へ',
+              body: `休憩時間に切り替わります（残り作業 ${this.remainingRepeatCount - 1} 回）。`,
+            });
+          }
+        }
+        break;
+      }
+
+      case 'repeat-break-run': {
+        const elapsed = this.getCurrentElapsedMs(now);
+        const remaining = Math.max(0, this.phaseTotalMs - elapsed);
+
+        this.checkHalfNotify(remaining, 'break');
+
+        if (remaining <= 0) {
+          // 休憩 → 次の作業時間へ切り替わり（約3秒アラーム）
+          this.state = 'repeat-phase-alarm';
+          this.nextRepeatPhaseAfterAlarm = 'work';
+          this.alarmStartAtMs = now;
+          this.alarmDurationMs = ALARM_PHASE_SWITCH_MS;
+          this.emit({
+            type: 'alarm-start',
+            kind: 'phase-switch',
+            durationMs: ALARM_PHASE_SWITCH_MS,
+            title: '休憩時間終了 → 作業時間へ',
+            body: `次の作業時間が始まります（残り作業 ${this.remainingRepeatCount - 1} 回）。`,
+          });
+        }
+        break;
+      }
+
+      case 'repeat-phase-alarm': {
+        if (now - this.alarmStartAtMs >= this.alarmDurationMs) {
+          this.emit({ type: 'alarm-stop' });
+          this.advanceAfterPhaseAlarm(now);
+        }
+        break;
+      }
+
+      case 'repeat-done-alarm': {
+        if (now - this.alarmStartAtMs >= this.alarmDurationMs) {
+          this.emit({ type: 'alarm-stop' });
+          this.state = 'repeat-ready';
+          this.remainingRepeatCount = this.repeatCount;
+          this.activeRepeatPhase = 'work';
+          this.accumulatedElapsedMs = 0;
+          this.halfNotified = false;
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  private getCurrentElapsedMs(now: number): number {
+    return this.accumulatedElapsedMs + Math.max(0, now - this.runStartAtMs);
+  }
+
+  private checkHalfNotify(remainingMs: number, phase: 'normal' | RepeatPhase): void {
+    if (this.halfNotified || this.phaseTotalMs <= 0) return;
+    if (remainingMs <= this.phaseTotalMs / 2) {
+      this.halfNotified = true;
+      // 実機仕様：消音時は計測半分通知は自動で無効
+      if (this.halfNotifyEnabled && this.volume !== 'mute') {
+        this.emit({ type: 'half-notify', phase });
+      }
+    }
+  }
+
+  public getSnapshot(): TimerSnapshot {
+    const now = this.clock.now();
+    let displayTotalSeconds = 0;
+    let litBars = 0;
+    let barDirection: 'countdown' | 'countup' = 'countdown';
+    let activeDialUnit: DialUnit | null = null;
+    let blinkTime = false;
+    let blinkRepeatCount = false;
+    let repeatIcon: RepeatPhase | null = null;
+    let displayRepeatCount: number | null = null;
+    let isRunning = false;
+    let isAlarming = false;
+    let statusLabel = '';
+
+    switch (this.state) {
+      case 'normal-idle': {
+        displayTotalSeconds = 0;
+        litBars = 0;
+        activeDialUnit = this.dialUnit;
+        statusLabel = '通常計測：待機（スタートでカウントアップ / ダイヤルで時間設定）';
+        break;
+      }
+
+      case 'normal-set': {
+        displayTotalSeconds = this.normalSetSeconds;
+        litBars = TOTAL_BARS;
+        activeDialUnit = this.dialUnit;
+        statusLabel = '通常計測：カウントダウン待機';
+        break;
+      }
+
+      case 'normal-countdown-run': {
+        const remainingMs = Math.max(0, this.phaseTotalMs - this.getCurrentElapsedMs(now));
+        displayTotalSeconds = Math.ceil(remainingMs / 1000);
+        litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        isRunning = true;
+        statusLabel = '通常計測：カウントダウン中';
+        break;
+      }
+
+      case 'normal-countdown-pause': {
+        const remainingMs = Math.max(0, this.phaseTotalMs - this.accumulatedElapsedMs);
+        displayTotalSeconds = Math.ceil(remainingMs / 1000);
+        litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        statusLabel = '通常計測：一時停止中';
+        break;
+      }
+
+      case 'normal-countup-run': {
+        const elapsedMs = Math.min(
+          MAX_COUNTUP_SECONDS * 1000,
+          this.getCurrentElapsedMs(now),
+        );
+        displayTotalSeconds = Math.floor(elapsedMs / 1000);
+        litBars = computeCountupBars(elapsedMs);
+        barDirection = 'countup';
+        isRunning = true;
+        statusLabel = '通常計測：カウントアップ中';
+        break;
+      }
+
+      case 'normal-countup-pause': {
+        const elapsedMs = Math.min(MAX_COUNTUP_SECONDS * 1000, this.accumulatedElapsedMs);
+        displayTotalSeconds = Math.floor(elapsedMs / 1000);
+        litBars = computeCountupBars(elapsedMs);
+        barDirection = 'countup';
+        statusLabel = '通常計測：カウントアップ一時停止中';
+        break;
+      }
+
+      case 'normal-alarm-cd': {
+        displayTotalSeconds = 0;
+        litBars = 0;
+        blinkTime = true;
+        isRunning = true;
+        isAlarming = true;
+        statusLabel = '通常計測：完了アラーム中';
+        break;
+      }
+
+      case 'normal-alarm-cu': {
+        displayTotalSeconds = MAX_COUNTUP_SECONDS;
+        litBars = TOTAL_BARS;
+        barDirection = 'countup';
+        blinkTime = true;
+        isRunning = true;
+        isAlarming = true;
+        statusLabel = '通常計測：カウントアップ上限アラーム中';
+        break;
+      }
+
+      case 'repeat-init': {
+        displayTotalSeconds = 0;
+        litBars = 0;
+        repeatIcon = 'work';
+        activeDialUnit = this.dialUnit;
+        statusLabel = 'リピート計測：作業時間を設定してください';
+        break;
+      }
+
+      case 'repeat-set-work': {
+        displayTotalSeconds = this.repeatWorkSeconds;
+        litBars = this.repeatWorkSeconds > 0 ? TOTAL_BARS : 0;
+        repeatIcon = 'work';
+        activeDialUnit = this.dialUnit;
+        blinkTime = true;
+        statusLabel = 'リピート計測：作業時間設定中（決定で休憩時間へ）';
+        break;
+      }
+
+      case 'repeat-set-break': {
+        displayTotalSeconds = this.repeatBreakSeconds;
+        litBars = this.repeatBreakSeconds > 0 ? TOTAL_BARS : 0;
+        repeatIcon = 'break';
+        activeDialUnit = this.dialUnit;
+        blinkTime = true;
+        statusLabel = 'リピート計測：休憩時間設定中（決定でリピート数へ）';
+        break;
+      }
+
+      case 'repeat-set-count': {
+        displayTotalSeconds = this.repeatWorkSeconds;
+        litBars = TOTAL_BARS;
+        repeatIcon = 'work';
+        displayRepeatCount = this.repeatCount;
+        blinkRepeatCount = true;
+        statusLabel = 'リピート計測：リピート数設定中（決定で確定）';
+        break;
+      }
+
+      case 'repeat-ready': {
+        displayTotalSeconds = this.repeatWorkSeconds;
+        litBars = TOTAL_BARS;
+        repeatIcon = 'work';
+        displayRepeatCount = this.repeatCount;
+        statusLabel = 'リピート計測：待機（スタートで計測開始）';
+        break;
+      }
+
+      case 'repeat-work-run': {
+        const remainingMs = Math.max(0, this.phaseTotalMs - this.getCurrentElapsedMs(now));
+        displayTotalSeconds = Math.ceil(remainingMs / 1000);
+        litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        repeatIcon = 'work';
+        displayRepeatCount = this.remainingRepeatCount;
+        isRunning = true;
+        statusLabel = `リピート計測：作業中（残り ${this.remainingRepeatCount} 回）`;
+        break;
+      }
+
+      case 'repeat-break-run': {
+        const remainingMs = Math.max(0, this.phaseTotalMs - this.getCurrentElapsedMs(now));
+        displayTotalSeconds = Math.ceil(remainingMs / 1000);
+        litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        repeatIcon = 'break';
+        displayRepeatCount = this.remainingRepeatCount;
+        isRunning = true;
+        statusLabel = `リピート計測：休憩中（残り作業 ${this.remainingRepeatCount - 1} 回）`;
+        break;
+      }
+
+      case 'repeat-pause': {
+        const remainingMs = Math.max(0, this.phaseTotalMs - this.accumulatedElapsedMs);
+        displayTotalSeconds = Math.ceil(remainingMs / 1000);
+        litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        repeatIcon = this.activeRepeatPhase;
+        displayRepeatCount = this.remainingRepeatCount;
+        statusLabel =
+          this.activeRepeatPhase === 'work'
+            ? 'リピート計測：作業一時停止中'
+            : 'リピート計測：休憩一時停止中';
+        break;
+      }
+
+      case 'repeat-phase-alarm': {
+        displayTotalSeconds = 0;
+        litBars = 0;
+        repeatIcon = this.activeRepeatPhase;
+        displayRepeatCount = this.remainingRepeatCount;
+        blinkTime = true;
+        isRunning = true;
+        isAlarming = true;
+        statusLabel =
+          this.nextRepeatPhaseAfterAlarm === 'break'
+            ? 'リピート計測：休憩時間へ切り替わり'
+            : 'リピート計測：次の作業時間へ切り替わり';
+        break;
+      }
+
+      case 'repeat-done-alarm': {
+        displayTotalSeconds = 0;
+        litBars = 0;
+        repeatIcon = 'work';
+        displayRepeatCount = 1;
+        blinkTime = true;
+        isRunning = true;
+        isAlarming = true;
+        statusLabel = 'リピート計測：全リピート完了アラーム中';
+        break;
+      }
+    }
+
+    const { minutes, seconds } = splitMinutesSeconds(displayTotalSeconds);
+
+    return {
+      mode: this.mode,
+      state: this.state,
+      displayMinutes: minutes,
+      displaySeconds: seconds,
+      litBars,
+      barDirection,
+      activeDialUnit,
+      blinkTime,
+      blinkRepeatCount,
+      repeatIcon,
+      displayRepeatCount,
+      showHalfNotifyIcon: this.halfNotifyEnabled && this.volume !== 'mute',
+      halfNotifyEnabled: this.halfNotifyEnabled,
+      showMuteIcon: this.volume === 'mute',
+      volume: this.volume,
+      brightness: this.brightness,
+      canSwitchMode: this.canSwitchMode(),
+      isRunning,
+      isAlarming,
+      statusLabel,
+    };
+  }
+}

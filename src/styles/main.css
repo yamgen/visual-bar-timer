@@ -1,0 +1,946 @@
+/* ============================================================================
+   Visual Bar Timer Plus (VBT20) — Hardware-Faithful Negative LCD Styling
+   ============================================================================ */
+
+:root {
+  --lcd-brightness: 0.86;
+  --lcd-glow-alpha: 0.35;
+
+  /* 4色カラー目盛り (左:赤 → 黄 → 緑 → 青) */
+  --bar-red: #ff453a;
+  --bar-yellow: #ffd60a;
+  --bar-green: #32d74b;
+  --bar-blue: #18a0fb;
+
+  /* ネガティブ液晶カラー */
+  --lcd-bg: #0c0e12;
+  --lcd-bg-edge: #07080b;
+  --lcd-digit-on: #f4f7fb;
+  --lcd-digit-off: rgba(255, 255, 255, 0.055);
+  --lcd-bar-off: rgba(255, 255, 255, 0.065);
+  --lcd-work-color: #ff9f0a;
+  --lcd-break-color: #38bdf8;
+  --lcd-mute-color: #ff5c5c;
+  --lcd-half-color: #fde047;
+
+  /* 筐体テーマ: デフォルト = クロ (VBT20-BK) */
+  --body-bg-top: #2b2e34;
+  --body-bg-bottom: #1b1d22;
+  --body-border: rgba(255, 255, 255, 0.1);
+  --body-inset: rgba(255, 255, 255, 0.06);
+  --body-text: #d6dae2;
+  --body-text-muted: #8b92a0;
+  --btn-bg: #32363e;
+  --btn-bg-hover: #3e434d;
+  --btn-bg-active: #25282f;
+  --btn-border: rgba(255, 255, 255, 0.12);
+  --btn-text: #e6eaf2;
+  --dial-bg-1: #3b4049;
+  --dial-bg-2: #1f2228;
+  --dial-ridge: rgba(255, 255, 255, 0.16);
+}
+
+/* シロ筐体テーマ (VBT20-W) */
+.vbt-shell[data-body-color='white'] {
+  --body-bg-top: #f7f8fa;
+  --body-bg-bottom: #e3e6ec;
+  --body-border: rgba(20, 24, 32, 0.14);
+  --body-inset: rgba(255, 255, 255, 0.9);
+  --body-text: #272c35;
+  --body-text-muted: #667080;
+  --btn-bg: #eef0f4;
+  --btn-bg-hover: #ffffff;
+  --btn-bg-active: #dce0e8;
+  --btn-border: rgba(20, 24, 32, 0.14);
+  --btn-text: #1f242d;
+  --dial-bg-1: #eef0f5;
+  --dial-bg-2: #cfd5df;
+  --dial-ridge: rgba(20, 24, 32, 0.22);
+}
+
+/* バックライト 3段階輝度 */
+.vbt-shell[data-brightness='1'] {
+  --lcd-brightness: 0.56;
+  --lcd-glow-alpha: 0.1;
+}
+.vbt-shell[data-brightness='2'] {
+  --lcd-brightness: 0.84;
+  --lcd-glow-alpha: 0.28;
+}
+.vbt-shell[data-brightness='3'] {
+  --lcd-brightness: 1;
+  --lcd-glow-alpha: 0.52;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: transparent;
+  font-family: 'Segoe UI', 'Yu Gothic UI', 'Meiryo', system-ui, -apple-system, sans-serif;
+  color: var(--body-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ブラウザ単体確認用の背景（Electron透過ウィンドウでは不要だが念のためbodyに透過を維持） */
+.vbt-shell {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  gap: 4px;
+}
+
+/* ----------------------------------------------------------------------------
+   天面操作バー
+   ---------------------------------------------------------------------------- */
+.vbt-top-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 8px;
+  border-radius: 10px;
+  background: linear-gradient(180deg, var(--body-bg-top), var(--body-bg-bottom));
+  border: 1px solid var(--body-border);
+  box-shadow:
+    inset 0 1px 0 var(--body-inset),
+    0 3px 10px rgba(0, 0, 0, 0.28);
+  -webkit-app-region: drag;
+  transition: opacity 0.2s ease, transform 0.2s ease;
+  flex-shrink: 0;
+}
+
+.vbt-shell.is-compact .vbt-top-bar {
+  opacity: 0.08;
+}
+
+.vbt-shell.is-compact:hover .vbt-top-bar,
+.vbt-shell.is-compact:focus-within .vbt-top-bar {
+  opacity: 1;
+}
+
+.vbt-hw-buttons,
+.vbt-top-right,
+.vbt-win-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  -webkit-app-region: no-drag;
+}
+
+.vbt-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--btn-border);
+  background: var(--btn-bg);
+  color: var(--btn-text);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background-color 0.12s ease, transform 0.08s ease, opacity 0.15s ease;
+}
+
+.vbt-btn:hover:not(:disabled) {
+  background: var(--btn-bg-hover);
+}
+
+.vbt-btn:active:not(:disabled) {
+  background: var(--btn-bg-active);
+  transform: translateY(1px);
+}
+
+.vbt-btn:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.vbt-btn.is-active {
+  border-color: rgba(253, 224, 71, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(253, 224, 71, 0.25);
+}
+
+.vbt-btn-icon {
+  display: inline-flex;
+  width: 12px;
+  height: 12px;
+}
+
+.vbt-btn-icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.vbt-btn-primary {
+  min-width: 68px;
+  background: linear-gradient(180deg, #2563eb, #1d4ed8);
+  border-color: rgba(147, 197, 253, 0.4);
+  color: #ffffff;
+}
+
+.vbt-btn-primary:hover:not(:disabled) {
+  background: linear-gradient(180deg, #3b82f6, #2563eb);
+}
+
+.vbt-btn-primary.is-running {
+  background: linear-gradient(180deg, #d97706, #b45309);
+  border-color: rgba(253, 230, 138, 0.4);
+}
+
+.vbt-btn-primary.is-alarming {
+  background: linear-gradient(180deg, #dc2626, #b91c1c);
+  border-color: rgba(254, 202, 202, 0.5);
+}
+
+/* リセット長押し（オールリセット）プログレスバー */
+.vbt-hold-bar {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 2px;
+  width: 0%;
+  background: #ff453a;
+  transition: width 0.05s linear;
+}
+
+/* 3段階音量スライドスイッチ */
+.vbt-vol-switch {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 2px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.22);
+  border: 1px solid var(--btn-border);
+  gap: 1px;
+}
+
+.vbt-shell[data-body-color='white'] .vbt-vol-switch {
+  background: rgba(0, 0, 0, 0.08);
+}
+
+.vbt-vol-opt {
+  height: 18px;
+  min-width: 22px;
+  padding: 0 4px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--body-text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.vbt-vol-opt:hover {
+  color: var(--btn-text);
+}
+
+.vbt-vol-opt.is-selected {
+  background: var(--btn-bg-hover);
+  color: var(--btn-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+
+.vbt-vol-opt[data-vol='mute'].is-selected {
+  background: #b91c1c;
+  color: #ffffff;
+}
+
+.vbt-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 4px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--body-text-muted);
+  cursor: pointer;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.vbt-icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.vbt-icon-btn:hover {
+  background: var(--btn-bg);
+  color: var(--btn-text);
+}
+
+.vbt-icon-btn.is-pinned {
+  color: #38bdf8;
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+}
+
+.vbt-close-btn:hover {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+/* ----------------------------------------------------------------------------
+   VBT20 本体筐体
+   ---------------------------------------------------------------------------- */
+.vbt-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border-radius: 16px;
+  background: linear-gradient(180deg, var(--body-bg-top) 0%, var(--body-bg-bottom) 100%);
+  border: 1px solid var(--body-border);
+  box-shadow:
+    inset 0 1px 1px var(--body-inset),
+    0 10px 26px rgba(0, 0, 0, 0.42);
+  padding: 9px 10px 9px 11px;
+  display: flex;
+  -webkit-app-region: drag;
+}
+
+.vbt-bezel {
+  display: flex;
+  align-items: stretch;
+  width: 100%;
+  height: 100%;
+  gap: 8px;
+}
+
+/* ----------------------------------------------------------------------------
+   ネガティブ液晶パネル
+   ---------------------------------------------------------------------------- */
+.vbt-lcd-glass {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+  border-radius: 10px;
+  background: radial-gradient(ellipse at 50% 35%, #12151c 0%, var(--lcd-bg) 62%, var(--lcd-bg-edge) 100%);
+  border: 1.5px solid rgba(0, 0, 0, 0.65);
+  box-shadow:
+    inset 0 2px 8px rgba(0, 0, 0, 0.85),
+    0 1px 0 rgba(255, 255, 255, 0.08);
+  padding: 9px 12px 7px;
+  gap: 11px;
+  position: relative;
+  overflow: hidden;
+  -webkit-app-region: no-drag;
+}
+
+/* 微細なガラス反射ハイライト */
+.vbt-lcd-glass::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.045) 0%,
+    rgba(255, 255, 255, 0.01) 36%,
+    transparent 37%
+  );
+  pointer-events: none;
+}
+
+/* 左：4色20目盛り液晶 */
+.vbt-lcd-left {
+  flex: 1.65;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.vbt-bar-container {
+  flex: 1;
+  display: flex;
+  align-items: stretch;
+  min-height: 0;
+}
+
+.vbt-bar-track {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: repeat(20, minmax(0, 1fr));
+  gap: 4px;
+  align-items: stretch;
+  padding: 2px 0;
+}
+
+.vbt-bar-seg {
+  border-radius: 2.5px;
+  background: var(--lcd-bar-off);
+  transition: background-color 0.08s ease, box-shadow 0.12s ease, opacity 0.12s ease;
+  position: relative;
+}
+
+.vbt-bar-seg.zone-end {
+  margin-right: 1px;
+}
+
+.vbt-bar-seg.is-lit {
+  opacity: var(--lcd-brightness);
+}
+
+.vbt-bar-seg.zone-red.is-lit {
+  background: var(--bar-red);
+  box-shadow: 0 0 10px rgba(255, 69, 58, var(--lcd-glow-alpha));
+}
+
+.vbt-bar-seg.zone-yellow.is-lit {
+  background: var(--bar-yellow);
+  box-shadow: 0 0 10px rgba(255, 214, 10, var(--lcd-glow-alpha));
+}
+
+.vbt-bar-seg.zone-green.is-lit {
+  background: var(--bar-green);
+  box-shadow: 0 0 10px rgba(50, 215, 75, var(--lcd-glow-alpha));
+}
+
+.vbt-bar-seg.zone-blue.is-lit {
+  background: var(--bar-blue);
+  box-shadow: 0 0 10px rgba(24, 160, 251, var(--lcd-glow-alpha));
+}
+
+.vbt-brand-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9px;
+  letter-spacing: 0.1em;
+  color: rgba(255, 255, 255, 0.32);
+  line-height: 1;
+}
+
+.vbt-brand-name {
+  font-weight: 700;
+}
+
+.vbt-status-hint {
+  letter-spacing: 0.03em;
+  color: rgba(255, 255, 255, 0.48);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 55%;
+}
+
+.vbt-lcd-divider {
+  width: 1px;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.12) 20%,
+    rgba(255, 255, 255, 0.12) 80%,
+    transparent 100%
+  );
+  flex-shrink: 0;
+}
+
+/* 右：タイマー液晶 */
+.vbt-lcd-right {
+  flex: 1;
+  min-width: 178px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 3px;
+}
+
+.vbt-lcd-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 20px;
+}
+
+.vbt-phase-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vbt-phase-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: rgba(255, 255, 255, 0.08);
+  transition: color 0.12s ease, filter 0.12s ease;
+}
+
+.vbt-phase-icon {
+  display: inline-flex;
+  width: 13px;
+  height: 13px;
+}
+
+.vbt-phase-icon svg {
+  width: 100%;
+  height: 100%;
+}
+
+.vbt-phase-badge.is-work.is-on {
+  color: var(--lcd-work-color);
+  opacity: var(--lcd-brightness);
+  filter: drop-shadow(0 0 5px rgba(255, 159, 10, var(--lcd-glow-alpha)));
+}
+
+.vbt-phase-badge.is-break.is-on {
+  color: var(--lcd-break-color);
+  opacity: var(--lcd-brightness);
+  filter: drop-shadow(0 0 5px rgba(56, 189, 248, var(--lcd-glow-alpha)));
+}
+
+/* リピート数 (2桁7セグメント) */
+.vbt-repeat-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+
+.vbt-repeat-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0.08;
+  transition: opacity 0.12s ease;
+}
+
+.vbt-repeat-count.is-visible {
+  opacity: var(--lcd-brightness);
+}
+
+.vbt-repeat-prefix {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--lcd-digit-on);
+  margin-right: 1px;
+}
+
+.vbt-repeat-digit-svg {
+  width: 10px;
+  height: 18px;
+}
+
+/* 5桁 7セグメントタイマー表示 */
+.vbt-lcd-digits-row {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: ns-resize;
+}
+
+.vbt-time-digits {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.vbt-unit-group {
+  position: relative;
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding-bottom: 5px;
+}
+
+.vbt-digits-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.vbt-digit-svg {
+  width: clamp(19px, 3.2vw, 28px);
+  height: clamp(34px, 5.8vw, 50px);
+  display: block;
+}
+
+.vbt-digit-svg.is-narrow {
+  width: clamp(8px, 1.3vw, 12px);
+}
+
+.seg {
+  fill: var(--lcd-digit-off);
+  transition: fill 0.06s ease;
+}
+
+.seg.is-on {
+  fill: var(--lcd-digit-on);
+  opacity: var(--lcd-brightness);
+  filter: drop-shadow(0 0 4px rgba(244, 247, 251, var(--lcd-glow-alpha)));
+}
+
+.vbt-unit-col {
+  display: inline-flex;
+  align-items: flex-end;
+  padding-bottom: 2px;
+}
+
+.vbt-unit-letter {
+  font-size: 11px;
+  font-weight: 800;
+  color: rgba(244, 247, 251, 0.72);
+  opacity: var(--lcd-brightness);
+  letter-spacing: 0.02em;
+}
+
+/* 設定位マーク（ダイヤル押し込みで分⇄秒にジャンプする下線インジケータ） */
+.vbt-cursor-mark {
+  position: absolute;
+  left: 2px;
+  right: 12px;
+  bottom: 0;
+  height: 2.5px;
+  border-radius: 2px;
+  background: #38bdf8;
+  box-shadow: 0 0 6px rgba(56, 189, 248, 0.65);
+  opacity: 0;
+  transform: scaleX(0.6);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.vbt-cursor-mark.is-visible {
+  opacity: var(--lcd-brightness);
+  transform: scaleX(1);
+}
+
+/* 点滅演出（設定中およびアラーム中） */
+@keyframes vbt-lcd-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0.18;
+  }
+}
+
+.vbt-time-digits.is-blinking,
+.vbt-repeat-count.is-blinking {
+  animation: vbt-lcd-blink 0.8s steps(1, end) infinite;
+}
+
+/* 下段：モード＆状態アイコン */
+.vbt-lcd-bottom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 16px;
+}
+
+.vbt-mode-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: rgba(255, 255, 255, 0.56);
+  opacity: var(--lcd-brightness);
+}
+
+.vbt-status-icons {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.vbt-lcd-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: rgba(255, 255, 255, 0.08);
+  transition: color 0.12s ease, opacity 0.12s ease;
+}
+
+.vbt-lcd-icon svg {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
+.vbt-lcd-icon-txt {
+  font-size: 9px;
+  font-weight: 800;
+}
+
+.vbt-lcd-icon.is-half.is-on {
+  color: var(--lcd-half-color);
+  opacity: var(--lcd-brightness);
+  filter: drop-shadow(0 0 4px rgba(253, 224, 71, var(--lcd-glow-alpha)));
+}
+
+.vbt-lcd-icon.is-mute.is-on {
+  color: var(--lcd-mute-color);
+  opacity: var(--lcd-brightness);
+  filter: drop-shadow(0 0 4px rgba(255, 92, 92, var(--lcd-glow-alpha)));
+}
+
+/* ----------------------------------------------------------------------------
+   右側面 時間設定ロータリーダイヤル
+   ---------------------------------------------------------------------------- */
+.vbt-dial-housing {
+  width: 34px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  -webkit-app-region: no-drag;
+}
+
+.vbt-dial {
+  position: relative;
+  width: 32px;
+  height: 82%;
+  min-height: 68px;
+  border-radius: 9px;
+  border: 1px solid var(--btn-border);
+  background: linear-gradient(90deg, var(--dial-bg-2) 0%, var(--dial-bg-1) 45%, var(--dial-bg-2) 100%);
+  box-shadow:
+    inset 0 1px 2px rgba(255, 255, 255, 0.16),
+    0 2px 6px rgba(0, 0, 0, 0.35);
+  cursor: ns-resize;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 0.08s ease, box-shadow 0.12s ease;
+}
+
+.vbt-dial:hover {
+  box-shadow:
+    inset 0 1px 2px rgba(255, 255, 255, 0.28),
+    0 0 0 1.5px rgba(56, 189, 248, 0.45);
+}
+
+.vbt-dial:active,
+.vbt-dial.is-pushed {
+  transform: scale(0.95);
+}
+
+.vbt-dial-knurl {
+  position: absolute;
+  inset: 6px 4px;
+  background-image: repeating-linear-gradient(
+    180deg,
+    transparent 0px,
+    transparent 4px,
+    var(--dial-ridge) 4px,
+    var(--dial-ridge) 6px
+  );
+  background-position-y: 0px;
+  border-radius: 4px;
+  pointer-events: none;
+}
+
+.vbt-dial-unit-badge {
+  position: relative;
+  z-index: 1;
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--btn-text);
+  background: var(--body-bg-bottom);
+  border: 1px solid var(--btn-border);
+  border-radius: 4px;
+  padding: 1px 4px;
+  line-height: 1.2;
+  pointer-events: none;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+/* ----------------------------------------------------------------------------
+   インライン設定オーバーレイ
+   ---------------------------------------------------------------------------- */
+.vbt-settings-overlay {
+  position: absolute;
+  inset: 6px;
+  z-index: 20;
+  border-radius: 11px;
+  background: rgba(16, 18, 24, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #edf1f7;
+  padding: 9px 12px;
+  display: flex;
+  align-items: stretch;
+  -webkit-app-region: no-drag;
+  backdrop-filter: blur(8px);
+}
+
+.vbt-settings-overlay[hidden] {
+  display: none;
+}
+
+.vbt-settings-grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1.15fr 1fr auto;
+  gap: 12px;
+  align-items: start;
+}
+
+.vbt-settings-col {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.vbt-settings-title {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #8ea0b8;
+  text-transform: uppercase;
+  margin-bottom: 1px;
+}
+
+.vbt-setting-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.vbt-seg-control {
+  display: inline-flex;
+  background: rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  padding: 2px;
+  gap: 2px;
+}
+
+.vbt-seg-btn {
+  border: none;
+  background: transparent;
+  color: #a8b3c4;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.vbt-seg-btn.is-selected {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.vbt-check-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vbt-check-row input {
+  accent-color: #38bdf8;
+  margin: 0;
+  cursor: pointer;
+}
+
+.vbt-shortcut-note {
+  font-size: 9.5px;
+  color: #8b97ab;
+  line-height: 1.35;
+  margin-top: 2px;
+}
+
+.vbt-preset-list {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+
+.vbt-preset-btn {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.07);
+  color: #eef2f8;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 4px 5px;
+  border-radius: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color 0.12s ease;
+}
+
+.vbt-preset-btn:hover {
+  background: rgba(56, 189, 248, 0.24);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.vbt-settings-close {
+  align-self: center;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.1);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 6px 10px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.vbt-settings-close:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+/* ----------------------------------------------------------------------------
+   コンパクト幅でのレスポンシブ調整
+   ---------------------------------------------------------------------------- */
+@media (max-width: 540px) {
+  .vbt-btn {
+    padding: 0 5px;
+    font-size: 10px;
+  }
+  .vbt-btn-primary {
+    min-width: 54px;
+  }
+  .vbt-lcd-right {
+    min-width: 142px;
+  }
+  .vbt-brand-name {
+    display: none;
+  }
+  .vbt-settings-grid {
+    grid-template-columns: 1fr 1fr auto;
+  }
+  .vbt-settings-col:nth-child(3) {
+    display: none;
+  }
+}

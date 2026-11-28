@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="chassis" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2e323a"/>
+      <stop offset="100%" stop-color="#17191e"/>
+    </linearGradient>
+    <linearGradient id="lcd" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#11141a"/>
+      <stop offset="100%" stop-color="#07080b"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="42" width="232" height="172" rx="34" fill="url(#chassis)" stroke="#444a56" stroke-width="4"/>
+  <rect x="28" y="62" width="200" height="132" rx="18" fill="url(#lcd)" stroke="#000000" stroke-width="3"/>
+  <!-- 4色バー (赤・黄・緑・青) -->
+  <rect x="44" y="86" width="32" height="84" rx="7" fill="#ff453a"/>
+  <rect x="86" y="86" width="32" height="84" rx="7" fill="#ffd60a"/>
+  <rect x="128" y="86" width="32" height="84" rx="7" fill="#32d74b"/>
+  <rect x="170" y="86" width="32" height="84" rx="7" fill="#18a0fb"/>
+</svg>
