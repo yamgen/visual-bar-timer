@@ -1,6 +1,6 @@
 {
   "name": "visual-bar-timer-plus",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "キングジム「ビジュアルバータイマー プラス (VBT20)」を再現したWindows向けデスクトップタイマー",
   "author": "yamgen",
   "license": "MIT",
@@ -33,7 +33,10 @@
       {
         "from": "assets",
         "to": "assets",
-        "filter": ["*.png", "*.ico"]
+        "filter": [
+          "*.png",
+          "*.ico"
+        ]
       }
     ],
     "win": {
@@ -41,11 +44,15 @@
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         },
         {
           "target": "portable",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ]
     },

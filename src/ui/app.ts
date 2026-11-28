@@ -1,6 +1,6 @@
 import { SoundEngine } from '../audio/soundEngine';
 import { TimerEngine } from '../core/timerEngine';
-import { BodyColor, DesktopSettings, VolumeLevel } from '../core/types';
+import { BodyColor, DesktopSettings, TimerSnapshot, VolumeLevel } from '../core/types';
 import { BarDisplay } from './barDisplay';
 import {
   applyAlwaysOnTop,
@@ -63,6 +63,7 @@ export class VisualBarTimerApp {
   private resetHoldTimer: number | null = null;
   private resetHoldAnimFrame: number | null = null;
   private resetTriggeredAll = false;
+  private lastRendered: TimerSnapshot | null = null;
 
   public async init(): Promise<void> {
     this.bindDom();
@@ -107,17 +108,20 @@ export class VisualBarTimerApp {
 
     // 100ms間隔でティック更新（単調クロック差分計算のためドリフトなし・低CPU負荷）
     window.setInterval(() => {
-      const prev = this.engine.getSnapshot();
       this.engine.tick();
       const next = this.engine.getSnapshot();
+      const prev = this.lastRendered;
       if (
+        !prev ||
         prev.state !== next.state ||
         prev.displayMinutes !== next.displayMinutes ||
         prev.displaySeconds !== next.displaySeconds ||
         prev.litBars !== next.litBars ||
-        prev.displayRepeatCount !== next.displayRepeatCount
+        prev.displayRepeatCount !== next.displayRepeatCount ||
+        prev.repeatIcon !== next.repeatIcon ||
+        prev.blinkTime !== next.blinkTime
       ) {
-        this.render();
+        this.render(next);
       }
     }, 100);
   }
@@ -588,8 +592,9 @@ export class VisualBarTimerApp {
     this.chkFlash.checked = this.desktop.flashTaskbar;
   }
 
-  private render(): void {
-    const snap = this.engine.getSnapshot();
+  private render(snapshot?: TimerSnapshot): void {
+    const snap = snapshot ?? this.engine.getSnapshot();
+    this.lastRendered = snap;
 
     // 明るさ反映
     this.shellEl.dataset.brightness = String(snap.brightness);
