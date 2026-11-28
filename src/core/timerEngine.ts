@@ -35,8 +35,7 @@ export const DEFAULT_PERSISTED_TIMER_STATE: PersistedTimerState = {
 
 function sanitizeCountdownSeconds(val: unknown): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return 0;
-  const clamped = Math.max(0, Math.min(MAX_COUNTDOWN_SECONDS, Math.floor(val)));
-  return Math.floor(clamped / 10) * 10;
+  return Math.max(0, Math.min(MAX_COUNTDOWN_SECONDS, Math.floor(val)));
 }
 
 function sanitizeRepeatCount(val: unknown): number {
@@ -73,7 +72,7 @@ export class TimerEngine {
 
   // ランタイム状態
   private state: TimerStateKind = 'normal-idle';
-  private dialUnit: DialUnit = 'seconds';
+  private dialUnit: DialUnit = 'minutes';
 
   // 単調クロック計測管理
   private runStartAtMs = 0;
@@ -103,8 +102,8 @@ export class TimerEngine {
       this.repeatCount = sanitizeRepeatCount(initial.repeatCount);
       this.repeatConfigured =
         Boolean(initial.repeatConfigured) &&
-        this.repeatWorkSeconds >= 10 &&
-        this.repeatBreakSeconds >= 10;
+        this.repeatWorkSeconds >= 1 &&
+        this.repeatBreakSeconds >= 1;
       this.halfNotifyEnabled = Boolean(initial.halfNotifyEnabled);
       this.volume = sanitizeVolume(initial.volume);
       this.brightness = sanitizeBrightness(initial.brightness);
@@ -138,13 +137,13 @@ export class TimerEngine {
   }
 
   private syncIdleStateForMode(): void {
-    this.dialUnit = 'seconds';
+    this.dialUnit = 'minutes';
     this.accumulatedElapsedMs = 0;
     this.halfNotified = false;
     if (this.mode === 'normal') {
       this.state = this.normalSetSeconds > 0 ? 'normal-set' : 'normal-idle';
     } else {
-      if (this.repeatConfigured && this.repeatWorkSeconds >= 10 && this.repeatBreakSeconds >= 10) {
+      if (this.repeatConfigured && this.repeatWorkSeconds >= 1 && this.repeatBreakSeconds >= 1) {
         this.state = 'repeat-ready';
         this.remainingRepeatCount = this.repeatCount;
         this.activeRepeatPhase = 'work';
@@ -206,49 +205,88 @@ export class TimerEngine {
     return next;
   }
 
-  /**
-   * 時間設定ダイヤルの押し込み操作（「秒」⇄「分」の位切替）
-   */
-  public pressDialPush(): boolean {
-    if (
+  public canAdjust(): boolean {
+    return (
+      this.state === 'normal-idle' ||
+      this.state === 'normal-set' ||
+      this.state === 'repeat-init' ||
+      this.state === 'repeat-set-work' ||
+      this.state === 'repeat-set-break' ||
+      this.state === 'repeat-set-count'
+    );
+  }
+
+  private canSelectTimeUnit(): boolean {
+    return (
       this.state === 'normal-idle' ||
       this.state === 'normal-set' ||
       this.state === 'repeat-init' ||
       this.state === 'repeat-set-work' ||
       this.state === 'repeat-set-break'
-    ) {
-      this.dialUnit = this.dialUnit === 'seconds' ? 'minutes' : 'seconds';
-      this.emit({ type: 'button-beep' });
-      return true;
-    }
-    return false;
+    );
   }
 
   /**
-   * 時間設定ダイヤルの回転操作（steps > 0: 時計回り増加 / steps < 0: 反時計回り減少）
+   * 設定中の位を直接指定する（「分」または「秒」）
    */
-  public rotateDial(steps: number): boolean {
-    if (steps === 0) return false;
-    const dir = steps > 0 ? 1 : -1;
-    const count = Math.abs(Math.trunc(steps));
+  public setDialUnit(unit: DialUnit): boolean {
+    if (!this.canSelectTimeUnit()) {
+      return false;
+    }
+    if (this.dialUnit === unit) {
+      return false;
+    }
+    this.dialUnit = unit;
+    this.emit({ type: 'button-beep' });
+    return true;
+  }
+
+  /**
+   * 設定中の位を「分」⇄「秒」でトグル切替する
+   */
+  public pressDialPush(): boolean {
+    if (!this.canSelectTimeUnit()) {
+      return false;
+    }
+    this.dialUnit = this.dialUnit === 'seconds' ? 'minutes' : 'seconds';
+    this.emit({ type: 'button-beep' });
+    return true;
+  }
+
+  /**
+   * 4ボタン (+10, -10, +1, -1) による時間・リピート数の増減操作
+   * - 分選択中: 分の位を delta 分増減 (0..199分でクランプ、秒は維持)
+   * - 秒選択中: 秒を delta 秒増減 (0..199分59秒でクランプ、分へ繰り上がり/繰り下がり)
+   * - リピート数設定中: リピート数を delta 回増減 (1..99回でクランプ)
+   */
+  public adjustByDelta(delta: number): boolean {
+    if (delta === 0 || !this.canAdjust()) return false;
+    const d = Math.trunc(delta);
+
+    const applyTimeDelta = (current: number): number => {
+      if (this.dialUnit === 'minutes') {
+        const mins = Math.floor(current / 60);
+        const secs = current % 60;
+        const nextMins = Math.max(0, Math.min(199, mins + d));
+        return nextMins * 60 + secs;
+      }
+      return Math.max(0, Math.min(MAX_COUNTDOWN_SECONDS, current + d));
+    };
 
     if (this.state === 'normal-idle' || this.state === 'normal-set') {
-      let sec = this.normalSetSeconds;
-      for (let i = 0; i < count; i++) {
-        sec = this.stepTimeSeconds(sec, dir);
-      }
-      this.normalSetSeconds = sec;
+      const next = applyTimeDelta(this.normalSetSeconds);
+      if (next === this.normalSetSeconds) return false;
+      this.normalSetSeconds = next;
       this.state = this.normalSetSeconds > 0 ? 'normal-set' : 'normal-idle';
       this.emit({ type: 'button-beep' });
       return true;
     }
 
     if (this.state === 'repeat-init' || this.state === 'repeat-set-work') {
-      let sec = this.repeatWorkSeconds;
-      for (let i = 0; i < count; i++) {
-        sec = this.stepTimeSeconds(sec, dir);
-      }
-      this.repeatWorkSeconds = sec;
+      const next = applyTimeDelta(this.repeatWorkSeconds);
+      if (next === this.repeatWorkSeconds && this.state === 'repeat-set-work') return false;
+      if (next === 0 && this.state === 'repeat-init') return false;
+      this.repeatWorkSeconds = next;
       this.repeatConfigured = false;
       this.state = 'repeat-set-work';
       this.emit({ type: 'button-beep' });
@@ -256,28 +294,30 @@ export class TimerEngine {
     }
 
     if (this.state === 'repeat-set-break') {
-      let sec = this.repeatBreakSeconds;
-      for (let i = 0; i < count; i++) {
-        sec = this.stepTimeSeconds(sec, dir);
-      }
-      this.repeatBreakSeconds = sec;
+      const next = applyTimeDelta(this.repeatBreakSeconds);
+      if (next === this.repeatBreakSeconds) return false;
+      this.repeatBreakSeconds = next;
       this.emit({ type: 'button-beep' });
       return true;
     }
 
     if (this.state === 'repeat-set-count') {
-      let c = this.repeatCount;
-      for (let i = 0; i < count; i++) {
-        c += dir;
-        if (c > MAX_REPEAT_COUNT) c = MIN_REPEAT_COUNT;
-        if (c < MIN_REPEAT_COUNT) c = MAX_REPEAT_COUNT;
-      }
-      this.repeatCount = c;
+      const next = Math.max(MIN_REPEAT_COUNT, Math.min(MAX_REPEAT_COUNT, this.repeatCount + d));
+      if (next === this.repeatCount) return false;
+      this.repeatCount = next;
       this.emit({ type: 'button-beep' });
       return true;
     }
 
     return false;
+  }
+
+  /**
+   * ステップ操作（ホイール・キーボード矢印用。1ステップ＝現在単位の +1 / -1）
+   */
+  public rotateDial(steps: number): boolean {
+    if (steps === 0) return false;
+    return this.adjustByDelta(Math.trunc(steps));
   }
 
   /**
@@ -303,7 +343,7 @@ export class TimerEngine {
     const w = sanitizeCountdownSeconds(workSeconds);
     const b = sanitizeCountdownSeconds(breakSeconds);
     const c = sanitizeRepeatCount(count);
-    if (w < 10 || b < 10) return false;
+    if (w < 1 || b < 1) return false;
 
     this.mode = 'repeat';
     this.repeatWorkSeconds = w;
@@ -313,33 +353,6 @@ export class TimerEngine {
     this.syncIdleStateForMode();
     this.emit({ type: 'button-beep' });
     return true;
-  }
-
-  private stepTimeSeconds(current: number, dir: 1 | -1): number {
-    if (this.dialUnit === 'seconds') {
-      if (dir > 0) {
-        const next = current + 10;
-        return next > MAX_COUNTDOWN_SECONDS ? 0 : next;
-      }
-      // 00M00S から反時計回りで 199M50S にラップアラウンド（実機VBT20仕様）
-      if (current === 0) {
-        return MAX_COUNTDOWN_SECONDS;
-      }
-      return Math.max(0, current - 10);
-    }
-
-    // 分の位を設定（0..199分を循環、秒の位は維持）
-    const mins = Math.floor(current / 60);
-    const secs = current % 60;
-    let nextMins = mins + dir;
-    if (nextMins > 199) {
-      nextMins = 0;
-    } else if (nextMins < 0) {
-      nextMins = 199;
-      // 00M00Sから逆回転した場合は199M50Sにせず199M00S（分単位の直感性）、
-      // 秒の位が0のまま199分へ。
-    }
-    return nextMins * 60 + secs;
   }
 
   /**
@@ -423,17 +436,17 @@ export class TimerEngine {
       }
 
       case 'repeat-set-work': {
-        if (this.repeatWorkSeconds < 10) {
+        if (this.repeatWorkSeconds < 1) {
           return false;
         }
         this.state = 'repeat-set-break';
-        this.dialUnit = 'seconds';
+        this.dialUnit = 'minutes';
         this.emit({ type: 'button-beep' });
         return true;
       }
 
       case 'repeat-set-break': {
-        if (this.repeatBreakSeconds < 10) {
+        if (this.repeatBreakSeconds < 1) {
           return false;
         }
         this.state = 'repeat-set-count';
@@ -449,7 +462,7 @@ export class TimerEngine {
         this.remainingRepeatCount = this.repeatCount;
         this.activeRepeatPhase = 'work';
         this.state = 'repeat-ready';
-        this.dialUnit = 'seconds';
+        this.dialUnit = 'minutes';
         this.emit({ type: 'button-beep' });
         return true;
       }
@@ -497,7 +510,7 @@ export class TimerEngine {
 
   /**
    * リセットボタン短押し
-   * - 通常モード: 初期画面 (00M00S) へ戻る（計測中は無効または一時停止後にリセット、実機同様に計測中も誤操作防止で一時停止後を基本としつつ停止・アラーム時はリセット可）
+   * - 通常モード: 初期画面 (00M00S) へ戻る
    * - リピートモード: 1つ前の操作画面に戻る
    */
   public pressReset(): boolean {
@@ -508,7 +521,7 @@ export class TimerEngine {
         this.normalSetSeconds = 0;
         this.accumulatedElapsedMs = 0;
         this.halfNotified = false;
-        this.dialUnit = 'seconds';
+        this.dialUnit = 'minutes';
         this.state = 'normal-idle';
         this.emit({ type: 'button-beep' });
         return true;
@@ -520,7 +533,7 @@ export class TimerEngine {
         this.normalSetSeconds = 0;
         this.accumulatedElapsedMs = 0;
         this.halfNotified = false;
-        this.dialUnit = 'seconds';
+        this.dialUnit = 'minutes';
         this.state = 'normal-idle';
         this.emit({ type: 'button-beep' });
         return true;
@@ -528,7 +541,7 @@ export class TimerEngine {
 
       case 'repeat-set-work': {
         this.repeatWorkSeconds = 0;
-        this.dialUnit = 'seconds';
+        this.dialUnit = 'minutes';
         this.state = 'repeat-init';
         this.emit({ type: 'button-beep' });
         return true;
@@ -536,7 +549,7 @@ export class TimerEngine {
 
       case 'repeat-set-break': {
         this.repeatBreakSeconds = 0;
-        this.dialUnit = 'seconds';
+        this.dialUnit = 'minutes';
         this.state = 'repeat-set-work';
         this.emit({ type: 'button-beep' });
         return true;
@@ -544,7 +557,7 @@ export class TimerEngine {
 
       case 'repeat-set-count': {
         this.repeatCount = 1;
-        this.dialUnit = 'seconds';
+        this.dialUnit = 'minutes';
         this.state = 'repeat-set-break';
         this.emit({ type: 'button-beep' });
         return true;
@@ -601,7 +614,7 @@ export class TimerEngine {
       this.normalSetSeconds = 0;
       this.accumulatedElapsedMs = 0;
       this.halfNotified = false;
-      this.dialUnit = 'seconds';
+      this.dialUnit = 'minutes';
       this.state = 'normal-idle';
       this.emit({ type: 'button-beep' });
       return true;
@@ -626,7 +639,7 @@ export class TimerEngine {
     this.activeRepeatPhase = 'work';
     this.accumulatedElapsedMs = 0;
     this.halfNotified = false;
-    this.dialUnit = 'seconds';
+    this.dialUnit = 'minutes';
     this.state = 'repeat-init';
     this.emit({ type: 'button-beep' });
     return true;
@@ -837,7 +850,7 @@ export class TimerEngine {
         displayTotalSeconds = 0;
         litBars = 0;
         activeDialUnit = this.dialUnit;
-        statusLabel = '通常計測：待機（スタートでカウントアップ / ダイヤルで時間設定）';
+        statusLabel = '通常計測：待機（スタートでカウントアップ / 右ボタンで時間設定）';
         break;
       }
 
@@ -1040,6 +1053,7 @@ export class TimerEngine {
       volume: this.volume,
       brightness: this.brightness,
       canSwitchMode: this.canSwitchMode(),
+      canAdjust: this.canAdjust(),
       isRunning,
       isAlarming,
       statusLabel,

@@ -41,9 +41,7 @@ export class VisualBarTimerApp {
   private btnSettings!: HTMLButtonElement;
   private btnMinimize!: HTMLButtonElement;
   private btnClose!: HTMLButtonElement;
-  private dialBtn!: HTMLButtonElement;
-  private dialKnurl!: HTMLElement;
-  private dialUnitBadge!: HTMLElement;
+  private stepButtons!: NodeListOf<HTMLButtonElement>;
   private badgeWork!: HTMLElement;
   private badgeBreak!: HTMLElement;
   private lcdIconHalf!: HTMLElement;
@@ -58,7 +56,6 @@ export class VisualBarTimerApp {
   private chkOsNotify!: HTMLInputElement;
   private chkFlash!: HTMLInputElement;
 
-  private knurlOffsetPx = 0;
   private saveTimer: number | null = null;
   private resetHoldTimer: number | null = null;
   private resetHoldAnimFrame: number | null = null;
@@ -146,9 +143,7 @@ export class VisualBarTimerApp {
     this.btnSettings = q('btn-settings');
     this.btnMinimize = q('btn-minimize');
     this.btnClose = q('btn-close');
-    this.dialBtn = q('vbt-dial');
-    this.dialKnurl = q('dial-knurl');
-    this.dialUnitBadge = q('dial-unit-badge');
+    this.stepButtons = document.querySelectorAll<HTMLButtonElement>('.vbt-step-btn');
     this.badgeWork = q('badge-work');
     this.badgeBreak = q('badge-break');
     this.lcdIconHalf = q('lcd-icon-half');
@@ -164,7 +159,11 @@ export class VisualBarTimerApp {
     this.chkFlash = q('chk-flash');
 
     this.barDisplay = new BarDisplay(q('bar-container'));
-    this.digitDisplay = new TimerDigitDisplay(q('digits-container'));
+    this.digitDisplay = new TimerDigitDisplay(q('digits-container'), (unit) => {
+      if (this.engine.setDialUnit(unit)) {
+        this.render();
+      }
+    });
     this.repeatCountDisplay = new RepeatCountDisplay(q('repeat-count-container'));
   }
 
@@ -196,10 +195,8 @@ export class VisualBarTimerApp {
     }, 200);
   }
 
-  private rotateDialWithFeedback(steps: number): void {
-    if (this.engine.rotateDial(steps)) {
-      this.knurlOffsetPx = (this.knurlOffsetPx + steps * 4) % 12;
-      this.dialKnurl.style.backgroundPositionY = `${this.knurlOffsetPx}px`;
+  private adjustWithFeedback(delta: number): void {
+    if (this.engine.adjustByDelta(delta)) {
       this.render();
       this.schedulePersist();
     }
@@ -297,18 +294,44 @@ export class VisualBarTimerApp {
       });
     });
 
-    // 時間設定ダイヤル（ホイール回転 + ドラッグ回転 + クリック押し込み）
-    this.dialBtn.addEventListener(
-      'wheel',
-      (e) => {
-        e.preventDefault();
-        const dir = e.deltaY < 0 ? 1 : -1;
-        this.rotateDialWithFeedback(dir);
-      },
-      { passive: false },
-    );
+    // 右側面 縦4ボタン (+10 / -10 / +1 / -1) — クリック＋押しっぱなし連続増減対応
+    this.stepButtons.forEach((btn) => {
+      const delta = Number(btn.dataset.delta ?? '0');
+      let holdDelayTimer: number | null = null;
+      let holdRepeatTimer: number | null = null;
 
-    // タイマー液晶上でのマウスホイール＆クリックでも直感操作
+      const stopHold = () => {
+        if (holdDelayTimer !== null) {
+          window.clearTimeout(holdDelayTimer);
+          holdDelayTimer = null;
+        }
+        if (holdRepeatTimer !== null) {
+          window.clearInterval(holdRepeatTimer);
+          holdRepeatTimer = null;
+        }
+      };
+
+      btn.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0 || btn.disabled) return;
+        this.adjustWithFeedback(delta);
+        stopHold();
+        holdDelayTimer = window.setTimeout(() => {
+          holdRepeatTimer = window.setInterval(() => {
+            if (btn.disabled) {
+              stopHold();
+              return;
+            }
+            this.adjustWithFeedback(delta);
+          }, 90);
+        }, 360);
+      });
+
+      btn.addEventListener('pointerup', stopHold);
+      btn.addEventListener('pointerleave', stopHold);
+      btn.addEventListener('pointercancel', stopHold);
+    });
+
+    // タイマー液晶上でのマウスホイールでも補助的に ±1 調整可能
     const digitsEl = document.getElementById('digits-container');
     if (digitsEl) {
       digitsEl.addEventListener(
@@ -316,63 +339,11 @@ export class VisualBarTimerApp {
         (e) => {
           e.preventDefault();
           const dir = e.deltaY < 0 ? 1 : -1;
-          this.rotateDialWithFeedback(dir);
+          this.adjustWithFeedback(e.shiftKey ? dir * 10 : dir);
         },
         { passive: false },
       );
-      digitsEl.addEventListener('click', () => {
-        if (this.engine.pressDialPush()) {
-          this.render();
-        }
-      });
     }
-
-    let dragStartY = 0;
-    let dragAccumPx = 0;
-    let didDrag = false;
-    let isDraggingDial = false;
-
-    this.dialBtn.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
-      isDraggingDial = true;
-      didDrag = false;
-      dragStartY = e.clientY;
-      dragAccumPx = 0;
-      this.dialBtn.setPointerCapture(e.pointerId);
-    });
-
-    this.dialBtn.addEventListener('pointermove', (e) => {
-      if (!isDraggingDial) return;
-      const dy = dragStartY - e.clientY;
-      dragStartY = e.clientY;
-      dragAccumPx += dy;
-      const STEP_PX = 12;
-      if (Math.abs(dragAccumPx) >= STEP_PX) {
-        const steps = Math.trunc(dragAccumPx / STEP_PX);
-        dragAccumPx -= steps * STEP_PX;
-        didDrag = true;
-        this.rotateDialWithFeedback(steps);
-      }
-    });
-
-    const endDialPointer = (e: PointerEvent) => {
-      if (!isDraggingDial) return;
-      isDraggingDial = false;
-      if (this.dialBtn.hasPointerCapture(e.pointerId)) {
-        this.dialBtn.releasePointerCapture(e.pointerId);
-      }
-      if (!didDrag) {
-        // ドラッグしていなければ押し込み（分⇄秒切替）
-        this.dialBtn.classList.add('is-pushed');
-        window.setTimeout(() => this.dialBtn.classList.remove('is-pushed'), 120);
-        if (this.engine.pressDialPush()) {
-          this.render();
-        }
-      }
-    };
-
-    this.dialBtn.addEventListener('pointerup', endDialPointer);
-    this.dialBtn.addEventListener('pointercancel', endDialPointer);
 
     // デスクトップ操作ボタン
     this.btnPin.addEventListener('click', () => this.toggleAlwaysOnTop());
@@ -502,15 +473,25 @@ export class VisualBarTimerApp {
         case '+':
         case '=':
           e.preventDefault();
-          this.rotateDialWithFeedback(1);
+          this.adjustWithFeedback(e.shiftKey ? 10 : 1);
           break;
         case 'ArrowDown':
         case '-':
           e.preventDefault();
-          this.rotateDialWithFeedback(-1);
+          this.adjustWithFeedback(e.shiftKey ? -10 : -1);
           break;
         case 'ArrowLeft':
+          e.preventDefault();
+          if (this.engine.setDialUnit('minutes')) {
+            this.render();
+          }
+          break;
         case 'ArrowRight':
+          e.preventDefault();
+          if (this.engine.setDialUnit('seconds')) {
+            this.render();
+          }
+          break;
         case 'Tab':
           e.preventDefault();
           if (this.engine.pressDialPush()) {
@@ -649,13 +630,18 @@ export class VisualBarTimerApp {
       btn.classList.toggle('is-selected', btn.dataset.vol === snap.volume);
     });
 
-    // ダイヤル表示バッジ
-    if (snap.state === 'repeat-set-count') {
-      this.dialUnitBadge.textContent = '回';
-    } else if (snap.activeDialUnit === 'minutes') {
-      this.dialUnitBadge.textContent = '分';
-    } else {
-      this.dialUnitBadge.textContent = '秒';
-    }
+    // 右側面 4ボタン (+10 / -10 / +1 / -1) の有効・無効とツールチップ更新
+    const unitLabel =
+      snap.state === 'repeat-set-count'
+        ? '回'
+        : snap.activeDialUnit === 'seconds'
+          ? '秒'
+          : '分';
+    this.stepButtons.forEach((btn) => {
+      btn.disabled = !snap.canAdjust;
+      const d = Number(btn.dataset.delta ?? '0');
+      const sign = d > 0 ? `+${d}` : String(d);
+      btn.title = `${sign}${unitLabel}`;
+    });
   }
 }

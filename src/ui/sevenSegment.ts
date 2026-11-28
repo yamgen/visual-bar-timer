@@ -83,13 +83,20 @@ export class TimerDigitDisplay {
   private readonly secUnitMark: HTMLSpanElement;
   private readonly root: HTMLDivElement;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, onSelectUnit?: (unit: 'minutes' | 'seconds') => void) {
     container.innerHTML = '';
     const root = document.createElement('div');
     root.className = 'vbt-time-digits';
 
     const minGroup = document.createElement('div');
     minGroup.className = 'vbt-unit-group vbt-min-group';
+    minGroup.title = 'クリックで「分」を選択';
+    if (onSelectUnit) {
+      minGroup.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onSelectUnit('minutes');
+      });
+    }
 
     const minDigitsWrap = document.createElement('div');
     minDigitsWrap.className = 'vbt-digits-row';
@@ -112,6 +119,13 @@ export class TimerDigitDisplay {
 
     const secGroup = document.createElement('div');
     secGroup.className = 'vbt-unit-group vbt-sec-group';
+    secGroup.title = 'クリックで「秒」を選択';
+    if (onSelectUnit) {
+      secGroup.addEventListener('click', (e) => {
+        e.stopPropagation();
+        onSelectUnit('seconds');
+      });
+    }
 
     const secDigitsWrap = document.createElement('div');
     secDigitsWrap.className = 'vbt-digits-row';

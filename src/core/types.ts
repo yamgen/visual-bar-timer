@@ -104,6 +104,8 @@ export interface TimerSnapshot {
   brightness: BrightnessLevel;
   /** 現在モード切替可能か */
   canSwitchMode: boolean;
+  /** 現在 +/- 時間・リピート数ボタンで調整可能か */
+  canAdjust: boolean;
   /** 計測中（またはアラーム中）かどうか */
   isRunning: boolean;
   /** アラーム鳴動中かどうか */
@@ -116,7 +118,7 @@ export interface Clock {
   now(): number;
 }
 
-export const MAX_COUNTDOWN_SECONDS = 199 * 60 + 50; // 199分50秒 = 11990秒
+export const MAX_COUNTDOWN_SECONDS = 199 * 60 + 59; // 199分59秒 = 11999秒
 export const MAX_COUNTUP_SECONDS = 199 * 60 + 59; // 199分59秒 = 11999秒
 export const MAX_REPEAT_COUNT = 99;
 export const MIN_REPEAT_COUNT = 1;

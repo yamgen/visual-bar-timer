@@ -44,44 +44,62 @@ describe('barMath (4色20目盛り計算)', () => {
   it('VBT20形式の時間フォーマット', () => {
     expect(formatVbtTime(0)).toBe('00M00S');
     expect(formatVbtTime(60 * 60)).toBe('60M00S');
-    expect(formatVbtTime(MAX_COUNTDOWN_SECONDS)).toBe('199M50S');
+    expect(formatVbtTime(MAX_COUNTDOWN_SECONDS)).toBe('199M59S');
     expect(formatVbtTime(MAX_COUNTUP_SECONDS)).toBe('199M59S');
   });
 });
 
 describe('TimerEngine - 通常計測モード', () => {
-  it('ダイヤル操作: 10秒刻み、押し込みで1分刻み、00M00Sから逆回転で199M50Sへラップアラウンド', () => {
+  it('縦4ボタン (+10/-10/+1/-1): 分選択(デフォルト)と秒選択・クランプ・繰り上がり/繰り下がり', () => {
     const clock = new FakeClock();
     const engine = new TimerEngine(undefined, clock);
 
-    expect(engine.getSnapshot().activeDialUnit).toBe('seconds');
+    expect(engine.getSnapshot().activeDialUnit).toBe('minutes');
     expect(engine.getSnapshot().litBars).toBe(0);
 
-    // 00M00S から反時計回り → 199M50S
-    engine.rotateDial(-1);
-    expect(engine.getSnapshot().displayMinutes).toBe(199);
-    expect(engine.getSnapshot().displaySeconds).toBe(50);
+    // 00M00S で -10 や -1 を押しても 00M00S のままクランプ
+    expect(engine.adjustByDelta(-10)).toBe(false);
+    expect(engine.getSnapshot().displayMinutes).toBe(0);
+
+    // +10×2、+1×5 → 25M00S
+    engine.adjustByDelta(10);
+    engine.adjustByDelta(10);
+    engine.adjustByDelta(1);
+    engine.adjustByDelta(1);
+    engine.adjustByDelta(1);
+    engine.adjustByDelta(1);
+    engine.adjustByDelta(1);
+    expect(engine.getSnapshot().displayMinutes).toBe(25);
+    expect(engine.getSnapshot().displaySeconds).toBe(0);
     expect(engine.getSnapshot().litBars).toBe(20);
 
-    // 199M50S から時計回り → 00M00S
-    engine.rotateDial(1);
-    expect(engine.getSnapshot().displayMinutes).toBe(0);
+    // -10 → 15M00S, -1 → 14M00S
+    engine.adjustByDelta(-10);
+    engine.adjustByDelta(-1);
+    expect(engine.getSnapshot().displayMinutes).toBe(14);
+
+    // 秒へ切替して -10 → 13M50S（繰り下がり）、+10 → 14M00S（繰り上がり）
+    engine.setDialUnit('seconds');
+    expect(engine.getSnapshot().activeDialUnit).toBe('seconds');
+    engine.adjustByDelta(-10);
+    expect(engine.getSnapshot().displayMinutes).toBe(13);
+    expect(engine.getSnapshot().displaySeconds).toBe(50);
+
+    engine.adjustByDelta(10);
+    expect(engine.getSnapshot().displayMinutes).toBe(14);
     expect(engine.getSnapshot().displaySeconds).toBe(0);
-    expect(engine.getSnapshot().litBars).toBe(0);
 
-    // 10秒刻みで3回 → 00M30S
-    engine.rotateDial(3);
-    expect(engine.getSnapshot().displayMinutes).toBe(0);
-    expect(engine.getSnapshot().displaySeconds).toBe(30);
+    // +1秒単位の微調整
+    engine.adjustByDelta(1);
+    expect(engine.getSnapshot().displaySeconds).toBe(1);
 
-    // ダイヤル押し込み → 分の位へジャンプ
-    engine.pressDialPush();
-    expect(engine.getSnapshot().activeDialUnit).toBe('minutes');
-
-    // 分を2回増やす → 02M30S
-    engine.rotateDial(2);
-    expect(engine.getSnapshot().displayMinutes).toBe(2);
-    expect(engine.getSnapshot().displaySeconds).toBe(30);
+    // 上限199分クランプ
+    engine.setDialUnit('minutes');
+    for (let i = 0; i < 20; i++) {
+      engine.adjustByDelta(10);
+    }
+    expect(engine.getSnapshot().displayMinutes).toBe(199);
+    expect(engine.getSnapshot().displaySeconds).toBe(1);
   });
 
   it('カウントダウン計測・一時停止・計測半分通知・10秒完了アラーム・直前設定画面への復帰', () => {
@@ -90,9 +108,8 @@ describe('TimerEngine - 通常計測モード', () => {
     const events: EngineEvent[] = [];
     engine.subscribe((e) => events.push(e));
 
-    // 1分 (60秒) 設定
-    engine.pressDialPush();
-    engine.rotateDial(1);
+    // デフォルトは分選択 → +1 で 1分 (60秒) 設定
+    engine.adjustByDelta(1);
     expect(engine.getSnapshot().displayMinutes).toBe(1);
     expect(engine.getSnapshot().displaySeconds).toBe(0);
     expect(engine.getSnapshot().litBars).toBe(20);
@@ -101,6 +118,7 @@ describe('TimerEngine - 通常計測モード', () => {
     engine.pressStartStop();
     expect(engine.getSnapshot().state).toBe('normal-countdown-run');
     expect(engine.canSwitchMode()).toBe(false);
+    expect(engine.getSnapshot().canAdjust).toBe(false);
 
     // 20秒経過 → 残り40秒
     clock.advance(20_000);
@@ -150,7 +168,9 @@ describe('TimerEngine - 通常計測モード', () => {
     expect(engine.getSnapshot().showMuteIcon).toBe(true);
     expect(engine.getSnapshot().showHalfNotifyIcon).toBe(false);
 
-    engine.rotateDial(2); // 20秒
+    engine.setDialUnit('seconds');
+    engine.adjustByDelta(10);
+    engine.adjustByDelta(10); // 20秒
     engine.pressStartStop();
     clock.advance(10_000);
     engine.tick();
@@ -199,8 +219,10 @@ describe('TimerEngine - リピート計測モード', () => {
     expect(engine.getSnapshot().state).toBe('repeat-init');
     expect(engine.getSnapshot().repeatIcon).toBe('work');
 
-    // 作業時間: 20秒設定（設定途中はモード切替不可＆数値点滅）
-    engine.rotateDial(2);
+    // 作業時間: 20秒設定（秒選択→+10×2）
+    engine.setDialUnit('seconds');
+    engine.adjustByDelta(10);
+    engine.adjustByDelta(10);
     expect(engine.getSnapshot().state).toBe('repeat-set-work');
     expect(engine.getSnapshot().blinkTime).toBe(true);
     expect(engine.canSwitchMode()).toBe(false);
@@ -209,14 +231,20 @@ describe('TimerEngine - リピート計測モード', () => {
     // 休憩時間: 10秒設定
     expect(engine.getSnapshot().state).toBe('repeat-set-break');
     expect(engine.getSnapshot().repeatIcon).toBe('break');
-    engine.rotateDial(1);
+    engine.setDialUnit('seconds');
+    engine.adjustByDelta(10);
     engine.pressStartStop(); // 決定
 
-    // リピート数: 初期01 → 03に設定
+    // リピート数: 初期01 → +10→11 → -10→01 → +1×2→03
     expect(engine.getSnapshot().state).toBe('repeat-set-count');
     expect(engine.getSnapshot().displayRepeatCount).toBe(1);
     expect(engine.getSnapshot().blinkRepeatCount).toBe(true);
-    engine.rotateDial(2); // 03
+    engine.adjustByDelta(10);
+    expect(engine.getSnapshot().displayRepeatCount).toBe(11);
+    engine.adjustByDelta(-10);
+    expect(engine.getSnapshot().displayRepeatCount).toBe(1);
+    engine.adjustByDelta(1);
+    engine.adjustByDelta(1);
     expect(engine.getSnapshot().displayRepeatCount).toBe(3);
     engine.pressStartStop(); // 決定
 
@@ -301,9 +329,9 @@ describe('TimerEngine - リピート計測モード', () => {
     const engine = new TimerEngine(undefined, clock);
     engine.pressMode();
 
-    engine.rotateDial(3); // work 30s
+    engine.adjustByDelta(10); // work 10m
     engine.pressStartStop();
-    engine.rotateDial(1); // break 10s
+    engine.adjustByDelta(1); // break 1m
     engine.pressStartStop();
     expect(engine.getSnapshot().state).toBe('repeat-set-count');
 
@@ -317,7 +345,7 @@ describe('TimerEngine - リピート計測モード', () => {
 
     // 再度設定して確定後、オールリセットで一気に初期画面へ
     engine.pressStartStop();
-    engine.rotateDial(1);
+    engine.adjustByDelta(1);
     engine.pressStartStop();
     engine.pressStartStop();
     expect(engine.getSnapshot().state).toBe('repeat-ready');

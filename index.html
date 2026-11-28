@@ -154,7 +154,7 @@
               <div
                 class="vbt-lcd-digits-row"
                 id="digits-container"
-                title="マウスホイールで時間調整 / クリックで分・秒切替"
+                title="M / S クリックで分・秒切替 / マウスホイールでも調整可"
               ></div>
 
               <div class="vbt-lcd-bottom-row">
@@ -172,17 +172,47 @@
             </div>
           </section>
 
-          <!-- 右側面 時間設定ロータリーダイヤル -->
-          <aside class="vbt-dial-housing">
+          <!-- 右側面 時間設定 縦4ボタン (+10 / -10 / +1 / -1) -->
+          <aside class="vbt-step-pad" aria-label="時間・リピート数設定ボタン">
             <button
               type="button"
-              id="vbt-dial"
-              class="vbt-dial"
-              title="回す(ホイール/上下ドラッグ): 時間・リピート数設定 / 押す(クリック): 分⇄秒切替"
-              aria-label="時間設定ダイヤル"
+              id="btn-step-p10"
+              class="vbt-step-btn is-plus is-ten"
+              data-delta="10"
+              title="+10 (Shift+↑)"
+              aria-label="プラス10"
             >
-              <span class="vbt-dial-knurl" id="dial-knurl"></span>
-              <span class="vbt-dial-unit-badge" id="dial-unit-badge">秒</span>
+              +10
+            </button>
+            <button
+              type="button"
+              id="btn-step-m10"
+              class="vbt-step-btn is-minus is-ten"
+              data-delta="-10"
+              title="-10 (Shift+↓)"
+              aria-label="マイナス10"
+            >
+              -10
+            </button>
+            <button
+              type="button"
+              id="btn-step-p1"
+              class="vbt-step-btn is-plus is-one"
+              data-delta="1"
+              title="+1 (↑)"
+              aria-label="プラス1"
+            >
+              +1
+            </button>
+            <button
+              type="button"
+              id="btn-step-m1"
+              class="vbt-step-btn is-minus is-one"
+              data-delta="-1"
+              title="-1 (↓)"
+              aria-label="マイナス1"
+            >
+              -1
             </button>
           </aside>
         </div>
@@ -220,7 +250,7 @@
                 <span>完了時にタスクバーを点滅</span>
               </label>
               <div class="vbt-shortcut-note">
-                Space:開始/停止 · ↑↓:時間 · ←→:分/秒 · M:モード · R:リセット
+                Space:開始/停止 · ↑↓:±1 · Shift+↑↓:±10 · ←→:分/秒 · M:モード · R:リセット
               </div>
             </div>
 
