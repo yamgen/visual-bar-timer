@@ -37,6 +37,27 @@ export function computeCountupBars(elapsedMs: number): number {
 }
 
 /**
+ * カウントダウン時のなめらかなバー進捗率 (0.0..1.0) を計算する。
+ */
+export function computeCountdownProgress(remainingMs: number, totalMs: number): number {
+  if (totalMs <= 0 || remainingMs <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.min(1, remainingMs / totalMs));
+}
+
+/**
+ * カウントアップ時のなめらかなバー進捗率 (0.0..1.0) を計算する。
+ */
+export function computeCountupProgress(elapsedMs: number): number {
+  if (elapsedMs <= 0) {
+    return 0;
+  }
+  const maxMs = MAX_COUNTUP_SECONDS * 1000;
+  return Math.max(0, Math.min(1, elapsedMs / maxMs));
+}
+
+/**
  * 秒数を (分, 秒) の組に変換する。
  */
 export function splitMinutesSeconds(totalSeconds: number): {

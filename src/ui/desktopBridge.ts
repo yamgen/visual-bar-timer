@@ -1,5 +1,5 @@
 import { DEFAULT_PERSISTED_TIMER_STATE } from '../core/timerEngine';
-import { DesktopSettings, FullAppConfig } from '../core/types';
+import { DesktopSettings, FullAppConfig, OverlaySyncPayload } from '../core/types';
 
 interface WindowVbtDesktopApi {
   loadConfig: () => Promise<Partial<FullAppConfig> | null>;
@@ -11,6 +11,12 @@ interface WindowVbtDesktopApi {
   closeApp: () => Promise<void>;
   showContextMenu: () => Promise<void>;
   onTrayCommand: (callback: (command: string) => void) => () => void;
+  broadcastState: (payload: OverlaySyncPayload) => void;
+  getLatestState: () => Promise<OverlaySyncPayload | null>;
+  onStateSync: (callback: (payload: OverlaySyncPayload) => void) => () => void;
+  sendOverlayAction: (action: string) => Promise<void>;
+  openControlWindow: () => Promise<void>;
+  hideControlWindow: () => Promise<void>;
 }
 
 declare global {
@@ -25,6 +31,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   bodyColor: 'black',
   alwaysOnTop: true,
   compactControls: false,
+  autoHideControlOnStart: false,
   osNotification: true,
   flashTaskbar: true,
 };
@@ -105,6 +112,18 @@ export async function minimizeToTray(): Promise<void> {
   }
 }
 
+export async function openControlWindow(): Promise<void> {
+  if (window.vbtDesktop) {
+    await window.vbtDesktop.openControlWindow();
+  }
+}
+
+export async function hideControlWindow(): Promise<void> {
+  if (window.vbtDesktop) {
+    await window.vbtDesktop.hideControlWindow();
+  }
+}
+
 export async function closeApplication(): Promise<void> {
   if (window.vbtDesktop) {
     await window.vbtDesktop.closeApp();
@@ -122,4 +141,36 @@ export function subscribeTrayCommands(handler: (command: string) => void): () =>
     return window.vbtDesktop.onTrayCommand(handler);
   }
   return () => {};
+}
+
+export function broadcastOverlayState(payload: OverlaySyncPayload): void {
+  if (window.vbtDesktop) {
+    window.vbtDesktop.broadcastState(payload);
+  }
+}
+
+export async function getLatestOverlayState(): Promise<OverlaySyncPayload | null> {
+  if (window.vbtDesktop) {
+    try {
+      return await window.vbtDesktop.getLatestState();
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function subscribeOverlayState(
+  handler: (payload: OverlaySyncPayload) => void,
+): () => void {
+  if (window.vbtDesktop) {
+    return window.vbtDesktop.onStateSync(handler);
+  }
+  return () => {};
+}
+
+export async function sendOverlayAction(action: string): Promise<void> {
+  if (window.vbtDesktop) {
+    await window.vbtDesktop.sendOverlayAction(action);
+  }
 }

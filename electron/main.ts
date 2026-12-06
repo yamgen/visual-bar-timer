@@ -4,12 +4,18 @@ import * as path from 'path';
 
 const APP_USER_MODEL_ID = 'com.yamgen.visual-bar-timer-plus';
 
-// VBT20本体(約152×36mm)＋天面操作バーのバランスに合わせた標準サイズ
-const DEFAULT_WIDTH = 660;
-const DEFAULT_HEIGHT = 204;
-const MIN_WIDTH = 440;
-const MIN_HEIGHT = 136;
-const ASPECT_RATIO = DEFAULT_WIDTH / DEFAULT_HEIGHT;
+// 設定・操作ウィンドウの標準サイズ
+const CONTROL_WIDTH = 560;
+const CONTROL_HEIGHT = 420;
+
+// 画面上部バー（幅いっぱい × 10px）
+const BAR_HEIGHT = 10;
+
+// 画面右下 残り時間オーバーレイ（縦50px・透過）
+const TIMER_WIDTH = 220;
+const TIMER_HEIGHT = 50;
+const TIMER_MARGIN_RIGHT = 14;
+const TIMER_MARGIN_BOTTOM = 12;
 
 interface WindowBounds {
   x: number;
@@ -24,16 +30,20 @@ interface StoredConfig {
     bodyColor?: 'black' | 'white';
     alwaysOnTop?: boolean;
     compactControls?: boolean;
+    autoHideControlOnStart?: boolean;
     osNotification?: boolean;
     flashTaskbar?: boolean;
     windowBounds?: WindowBounds;
   };
 }
 
-let mainWindow: BrowserWindow | null = null;
+let controlWindow: BrowserWindow | null = null;
+let barWindow: BrowserWindow | null = null;
+let timerWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let isQuitting = false;
 let currentAlwaysOnTop = true;
+let lastSyncPayload: unknown = null;
 
 function getConfigPath(): string {
   return path.join(app.getPath('userData'), 'vbt20-config.json');
@@ -71,114 +81,180 @@ function writeStoredConfig(config: StoredConfig): void {
   }
 }
 
-function clampBoundsToDisplays(bounds?: WindowBounds): WindowBounds {
+function clampControlPosition(bounds?: WindowBounds): WindowBounds {
   const displays = screen.getAllDisplays();
   const primary = screen.getPrimaryDisplay().workArea;
 
-  if (!bounds) {
-    return {
-      width: DEFAULT_WIDTH,
-      height: DEFAULT_HEIGHT,
-      x: Math.round(primary.x + primary.width - DEFAULT_WIDTH - 32),
-      y: Math.round(primary.y + primary.height - DEFAULT_HEIGHT - 32),
-    };
-  }
+  const defaultBounds: WindowBounds = {
+    width: CONTROL_WIDTH,
+    height: CONTROL_HEIGHT,
+    x: Math.round(primary.x + (primary.width - CONTROL_WIDTH) / 2),
+    y: Math.round(primary.y + (primary.height - CONTROL_HEIGHT) / 2),
+  };
 
-  const width = Math.max(MIN_WIDTH, Math.round(bounds.width || DEFAULT_WIDTH));
-  const height = Math.max(MIN_HEIGHT, Math.round(bounds.height || DEFAULT_HEIGHT));
+  if (!bounds) {
+    return defaultBounds;
+  }
 
   const intersectsAny = displays.some((d) => {
     const wa = d.workArea;
     return (
-      bounds.x + width > wa.x + 40 &&
+      bounds.x + CONTROL_WIDTH > wa.x + 40 &&
       bounds.x < wa.x + wa.width - 40 &&
-      bounds.y + height > wa.y + 40 &&
+      bounds.y + CONTROL_HEIGHT > wa.y + 40 &&
       bounds.y < wa.y + wa.height - 40
     );
   });
 
   if (!intersectsAny) {
-    return {
-      width,
-      height,
-      x: Math.round(primary.x + primary.width - width - 32),
-      y: Math.round(primary.y + primary.height - height - 32),
-    };
+    return defaultBounds;
   }
 
   return {
-    width,
-    height,
+    width: CONTROL_WIDTH,
+    height: CONTROL_HEIGHT,
     x: Math.round(bounds.x),
     y: Math.round(bounds.y),
   };
 }
 
-function persistWindowBounds(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  const bounds = mainWindow.getBounds();
+function getTopBarBounds(): WindowBounds {
+  const wa = screen.getPrimaryDisplay().workArea;
+  return {
+    x: wa.x,
+    y: wa.y,
+    width: wa.width,
+    height: BAR_HEIGHT,
+  };
+}
+
+function getCornerTimerBounds(): WindowBounds {
+  const wa = screen.getPrimaryDisplay().workArea;
+  return {
+    x: Math.round(wa.x + wa.width - TIMER_WIDTH - TIMER_MARGIN_RIGHT),
+    y: Math.round(wa.y + wa.height - TIMER_HEIGHT - TIMER_MARGIN_BOTTOM),
+    width: TIMER_WIDTH,
+    height: TIMER_HEIGHT,
+  };
+}
+
+function persistControlBounds(): void {
+  if (!controlWindow || controlWindow.isDestroyed()) return;
+  const bounds = controlWindow.getBounds();
   const current = readStoredConfig();
   writeStoredConfig({
     ...current,
     desktop: {
       ...current.desktop,
-      windowBounds: bounds,
+      windowBounds: {
+        x: bounds.x,
+        y: bounds.y,
+        width: CONTROL_WIDTH,
+        height: CONTROL_HEIGHT,
+      },
     },
   });
 }
 
-function sendTrayCommand(command: string): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send('vbt:tray-command', command);
+function loadView(win: BrowserWindow, view: 'control' | 'bar' | 'timer'): void {
+  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+  if (devServerUrl) {
+    const base = devServerUrl.endsWith('/') ? devServerUrl.slice(0, -1) : devServerUrl;
+    void win.loadURL(`${base}/?view=${view}`);
+  } else {
+    void win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {
+      query: { view },
+    });
+  }
+}
+
+function applyAlwaysOnTopToAll(flag: boolean): void {
+  currentAlwaysOnTop = flag;
+  if (barWindow && !barWindow.isDestroyed()) {
+    barWindow.setAlwaysOnTop(flag, 'screen-saver');
+  }
+  if (timerWindow && !timerWindow.isDestroyed()) {
+    timerWindow.setAlwaysOnTop(flag, 'screen-saver');
+  }
+  if (controlWindow && !controlWindow.isDestroyed()) {
+    controlWindow.setAlwaysOnTop(flag, 'floating');
+  }
+}
+
+function showControlWindow(): void {
+  if (!controlWindow || controlWindow.isDestroyed()) return;
+  if (controlWindow.isMinimized()) controlWindow.restore();
+  controlWindow.show();
+  controlWindow.focus();
+}
+
+function hideControlWindow(): void {
+  if (!controlWindow || controlWindow.isDestroyed()) return;
+  controlWindow.hide();
+}
+
+function repositionOverlayWindows(): void {
+  if (barWindow && !barWindow.isDestroyed()) {
+    barWindow.setBounds(getTopBarBounds());
+  }
+  if (timerWindow && !timerWindow.isDestroyed()) {
+    timerWindow.setBounds(getCornerTimerBounds());
+  }
+}
+
+function sendControlCommand(command: string): void {
+  if (!controlWindow || controlWindow.isDestroyed()) return;
+  controlWindow.webContents.send('vbt:tray-command', command);
 }
 
 function buildContextMenu(): Menu {
+  const controlVisible = Boolean(controlWindow && !controlWindow.isDestroyed() && controlWindow.isVisible());
   return Menu.buildFromTemplate([
     {
+      label: controlVisible ? '設定・操作画面を隠す' : '設定・操作画面を開く',
+      click: () => {
+        if (controlVisible) {
+          hideControlWindow();
+        } else {
+          showControlWindow();
+        }
+        updateTrayMenu();
+      },
+    },
+    { type: 'separator' },
+    {
       label: 'スタート / ストップ (Space)',
-      click: () => sendTrayCommand('start-stop'),
+      click: () => sendControlCommand('start-stop'),
     },
     {
       label: 'リセット (R)',
-      click: () => sendTrayCommand('reset'),
+      click: () => sendControlCommand('reset'),
     },
     { type: 'separator' },
     {
       label: 'プリセット: ポモドーロ (25分 / 5分 × 4回)',
-      click: () => sendTrayCommand('preset-pomodoro'),
+      click: () => sendControlCommand('preset-pomodoro'),
     },
     {
       label: 'プリセット: 60分カウントダウン',
-      click: () => sendTrayCommand('preset-60m'),
+      click: () => sendControlCommand('preset-60m'),
     },
     {
       label: 'プリセット: 15分カウントダウン',
-      click: () => sendTrayCommand('preset-15m'),
+      click: () => sendControlCommand('preset-15m'),
     },
     { type: 'separator' },
     {
       label: '常に最前面に表示 (T)',
       type: 'checkbox',
       checked: currentAlwaysOnTop,
-      click: () => sendTrayCommand('toggle-always-on-top'),
+      click: () => sendControlCommand('toggle-always-on-top'),
     },
     {
       label: '本体色切替 (クロ / シロ)',
-      click: () => sendTrayCommand('toggle-body-color'),
-    },
-    {
-      label: 'ミニマル表示切替 (操作バー自動隠し)',
-      click: () => sendTrayCommand('toggle-compact'),
+      click: () => sendControlCommand('toggle-body-color'),
     },
     { type: 'separator' },
-    {
-      label: '表示 / 前面へ',
-      click: () => {
-        if (!mainWindow) return;
-        mainWindow.show();
-        mainWindow.focus();
-      },
-    },
     {
       label: '終了',
       click: () => {
@@ -205,34 +281,133 @@ function createTray(): void {
   updateTrayMenu();
 
   tray.on('click', () => {
-    if (!mainWindow) return;
-    if (mainWindow.isVisible()) {
-      mainWindow.focus();
+    if (!controlWindow || controlWindow.isDestroyed()) return;
+    if (controlWindow.isVisible()) {
+      controlWindow.focus();
     } else {
-      mainWindow.show();
-      mainWindow.focus();
+      showControlWindow();
     }
+    updateTrayMenu();
   });
 }
 
-function createMainWindow(): void {
-  const stored = readStoredConfig();
-  const bounds = clampBoundsToDisplays(stored.desktop?.windowBounds);
-  currentAlwaysOnTop = stored.desktop?.alwaysOnTop ?? true;
-
-  const iconPath = getAssetPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png');
-
-  mainWindow = new BrowserWindow({
+function createBarWindow(): void {
+  const bounds = getTopBarBounds();
+  barWindow = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
-    minWidth: MIN_WIDTH,
-    minHeight: MIN_HEIGHT,
+    minWidth: 100,
+    minHeight: BAR_HEIGHT,
+    maxHeight: BAR_HEIGHT,
+    useContentSize: true,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
-    resizable: true,
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    focusable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    alwaysOnTop: currentAlwaysOnTop,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  barWindow.setBounds(bounds);
+  barWindow.setIgnoreMouseEvents(true);
+  if (currentAlwaysOnTop) {
+    barWindow.setAlwaysOnTop(true, 'screen-saver');
+  }
+
+  barWindow.webContents.on('did-finish-load', () => {
+    if (lastSyncPayload && barWindow && !barWindow.isDestroyed()) {
+      barWindow.webContents.send('vbt:state-sync', lastSyncPayload);
+    }
+  });
+
+  barWindow.on('closed', () => {
+    barWindow = null;
+  });
+
+  loadView(barWindow, 'bar');
+}
+
+function createTimerWindow(): void {
+  const bounds = getCornerTimerBounds();
+  timerWindow = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    minWidth: 140,
+    minHeight: TIMER_HEIGHT,
+    maxHeight: TIMER_HEIGHT,
+    useContentSize: true,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    hasShadow: false,
+    alwaysOnTop: currentAlwaysOnTop,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+
+  timerWindow.setBounds(bounds);
+  if (currentAlwaysOnTop) {
+    timerWindow.setAlwaysOnTop(true, 'screen-saver');
+  }
+
+  timerWindow.webContents.on('did-finish-load', () => {
+    if (lastSyncPayload && timerWindow && !timerWindow.isDestroyed()) {
+      timerWindow.webContents.send('vbt:state-sync', lastSyncPayload);
+    }
+  });
+
+  timerWindow.on('closed', () => {
+    timerWindow = null;
+  });
+
+  loadView(timerWindow, 'timer');
+}
+
+function createControlWindow(): void {
+  const stored = readStoredConfig();
+  const bounds = clampControlPosition(stored.desktop?.windowBounds);
+  currentAlwaysOnTop = stored.desktop?.alwaysOnTop ?? true;
+
+  const iconPath = getAssetPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png');
+
+  controlWindow = new BrowserWindow({
+    x: bounds.x,
+    y: bounds.y,
+    width: bounds.width,
+    height: bounds.height,
+    useContentSize: true,
+    frame: false,
+    transparent: true,
+    backgroundColor: '#00000000',
+    resizable: false,
     maximizable: false,
     fullscreenable: false,
     alwaysOnTop: currentAlwaysOnTop,
@@ -248,58 +423,41 @@ function createMainWindow(): void {
     },
   });
 
-  mainWindow.setAspectRatio(ASPECT_RATIO);
-  mainWindow.on('will-resize', (event, newBounds) => {
-    const adjustedWidth = Math.max(MIN_WIDTH, newBounds.width);
-    const adjustedHeight = Math.max(MIN_HEIGHT, Math.round(adjustedWidth / ASPECT_RATIO));
-    if (Math.abs(newBounds.height - adjustedHeight) > 2) {
-      event.preventDefault();
-      mainWindow?.setBounds({
-        x: newBounds.x,
-        y: newBounds.y,
-        width: adjustedWidth,
-        height: adjustedHeight,
-      });
-    }
-  });
   if (currentAlwaysOnTop) {
-    mainWindow.setAlwaysOnTop(true, 'floating');
+    controlWindow.setAlwaysOnTop(true, 'floating');
   }
 
-  // ウィンドウ移動・リサイズ時に位置をデバウンス保存
   let boundsTimer: NodeJS.Timeout | null = null;
   const scheduleBoundsSave = () => {
     if (boundsTimer) clearTimeout(boundsTimer);
     boundsTimer = setTimeout(() => {
-      persistWindowBounds();
+      persistControlBounds();
     }, 300);
   };
-  mainWindow.on('moved', scheduleBoundsSave);
-  mainWindow.on('resized', scheduleBoundsSave);
+  controlWindow.on('moved', scheduleBoundsSave);
 
-  mainWindow.on('focus', () => {
-    mainWindow?.flashFrame(false);
+  controlWindow.on('focus', () => {
+    controlWindow?.flashFrame(false);
   });
 
-  mainWindow.on('close', (event) => {
-    persistWindowBounds();
-    if (!isQuitting && tray) {
-      // 通常の終了ボタンではなくOS側閉じイベント時はそのまま終了可能にするため、
-      // isQuitting を確認して終了処理する
-      void event;
+  controlWindow.on('show', () => updateTrayMenu());
+  controlWindow.on('hide', () => updateTrayMenu());
+
+  controlWindow.on('close', (event) => {
+    persistControlBounds();
+    if (!isQuitting) {
+      // 設定画面を閉じても上部バー・右下残り時間オーバーレイは継続動作させる
+      event.preventDefault();
+      controlWindow?.hide();
+      updateTrayMenu();
     }
   });
 
-  mainWindow.on('closed', () => {
-    mainWindow = null;
+  controlWindow.on('closed', () => {
+    controlWindow = null;
   });
 
-  const devServerUrl = process.env.VITE_DEV_SERVER_URL;
-  if (devServerUrl) {
-    void mainWindow.loadURL(devServerUrl);
-  } else {
-    void mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
-  }
+  loadView(controlWindow, 'control');
 }
 
 function registerIpcHandlers(): void {
@@ -320,10 +478,7 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('vbt:set-always-on-top', (_event, value: boolean) => {
-    currentAlwaysOnTop = Boolean(value);
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.setAlwaysOnTop(currentAlwaysOnTop, 'floating');
-    }
+    applyAlwaysOnTopToAll(Boolean(value));
     updateTrayMenu();
     return currentAlwaysOnTop;
   });
@@ -334,43 +489,69 @@ function registerIpcHandlers(): void {
     const n = new Notification({
       title: payload.title,
       body: payload.body,
-      silent: true, // サウンドはWeb Audio側のVBT20アラーム音で統一制御する
+      silent: true,
       icon: fs.existsSync(iconPath) ? iconPath : undefined,
     });
     n.on('click', () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
+      showControlWindow();
     });
     n.show();
   });
 
   ipcMain.handle('vbt:flash-frame', (_event, flag: boolean) => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.flashFrame(Boolean(flag));
+    if (controlWindow && !controlWindow.isDestroyed()) {
+      controlWindow.flashFrame(Boolean(flag));
     }
   });
 
   ipcMain.handle('vbt:minimize-to-tray', () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.hide();
-    }
+    hideControlWindow();
+  });
+
+  ipcMain.handle('vbt:open-control-window', () => {
+    showControlWindow();
+  });
+
+  ipcMain.handle('vbt:hide-control-window', () => {
+    hideControlWindow();
   });
 
   ipcMain.handle('vbt:close-app', () => {
     isQuitting = true;
-    persistWindowBounds();
+    persistControlBounds();
     app.quit();
   });
 
-  ipcMain.handle('vbt:show-context-menu', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    buildContextMenu().popup({ window: mainWindow });
+  ipcMain.handle('vbt:show-context-menu', (event) => {
+    const targetWin = BrowserWindow.fromWebContents(event.sender) ?? controlWindow;
+    if (!targetWin || targetWin.isDestroyed()) return;
+    buildContextMenu().popup({ window: targetWin });
+  });
+
+  ipcMain.on('vbt:broadcast-state', (_event, payload: unknown) => {
+    lastSyncPayload = payload;
+    if (barWindow && !barWindow.isDestroyed()) {
+      barWindow.webContents.send('vbt:state-sync', payload);
+    }
+    if (timerWindow && !timerWindow.isDestroyed()) {
+      timerWindow.webContents.send('vbt:state-sync', payload);
+    }
+  });
+
+  ipcMain.handle('vbt:get-latest-state', () => {
+    return lastSyncPayload;
+  });
+
+  ipcMain.handle('vbt:overlay-action', (_event, action: string) => {
+    if (action === 'open-settings') {
+      showControlWindow();
+      return;
+    }
+    sendControlCommand(action);
   });
 }
 
-// 多重起動防止（Windowsで2重起動したら既存ウィンドウを前面に表示）
+// 多重起動防止（Windowsで2重起動したら設定・操作ウィンドウを前面に表示）
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
   app.quit();
@@ -378,17 +559,19 @@ if (!gotSingleInstanceLock) {
   app.setAppUserModelId(APP_USER_MODEL_ID);
 
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    showControlWindow();
   });
 
   app.whenReady().then(() => {
     registerIpcHandlers();
+    createControlWindow();
+    createBarWindow();
+    createTimerWindow();
     createTray();
-    createMainWindow();
+
+    screen.on('display-metrics-changed', repositionOverlayWindows);
+    screen.on('display-added', repositionOverlayWindows);
+    screen.on('display-removed', repositionOverlayWindows);
   });
 
   app.on('window-all-closed', () => {
@@ -399,6 +582,12 @@ if (!gotSingleInstanceLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
-    persistWindowBounds();
+    persistControlBounds();
+    if (barWindow && !barWindow.isDestroyed()) {
+      barWindow.destroy();
+    }
+    if (timerWindow && !timerWindow.isDestroyed()) {
+      timerWindow.destroy();
+    }
   });
 }

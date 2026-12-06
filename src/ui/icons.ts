@@ -68,4 +68,22 @@ export const LCD_ICONS = {
   minimize: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
     <line x1="5" y1="12" x2="19" y2="12"/>
   </svg>`,
+
+  play: `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <path d="M7 5.25v13.5a1 1 0 0 0 1.52.85l10.6-6.75a1 1 0 0 0 0-1.7L8.52 4.4A1 1 0 0 0 7 5.25Z"/>
+  </svg>`,
+
+  pause: `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <rect x="6" y="4.5" width="4.5" height="15" rx="1.2"/>
+    <rect x="13.5" y="4.5" width="4.5" height="15" rx="1.2"/>
+  </svg>`,
+
+  stop: `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+    <rect x="5.5" y="5.5" width="13" height="13" rx="2"/>
+  </svg>`,
+
+  power: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M12 2.5v8.5"/>
+    <path d="M17.66 6.34a8 8 0 1 1-11.32 0"/>
+  </svg>`,
 };

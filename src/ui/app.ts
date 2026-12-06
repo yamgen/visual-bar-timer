@@ -1,12 +1,21 @@
 import { SoundEngine } from '../audio/soundEngine';
 import { TimerEngine } from '../core/timerEngine';
-import { BodyColor, DesktopSettings, TimerSnapshot, VolumeLevel } from '../core/types';
+import {
+  BodyColor,
+  DesktopSettings,
+  OverlaySyncPayload,
+  TimerSnapshot,
+  VolumeLevel,
+} from '../core/types';
 import { BarDisplay } from './barDisplay';
 import {
   applyAlwaysOnTop,
+  broadcastOverlayState,
   closeApplication,
+  hideControlWindow,
+  isElectronEnv,
   loadFullConfig,
-  minimizeToTray,
+  openControlWindow,
   saveFullConfig,
   sendDesktopNotification,
   setTaskbarFlash,
@@ -18,7 +27,12 @@ import { RepeatCountDisplay, TimerDigitDisplay } from './sevenSegment';
 
 const ALL_RESET_HOLD_MS = 650;
 
+export interface VisualBarTimerAppOptions {
+  onStateSync?: (payload: OverlaySyncPayload) => void;
+}
+
 export class VisualBarTimerApp {
+  private readonly options: VisualBarTimerAppOptions;
   private engine!: TimerEngine;
   private desktop!: DesktopSettings;
   private readonly sound = new SoundEngine();
@@ -38,8 +52,7 @@ export class VisualBarTimerApp {
   private labelStartStop!: HTMLElement;
   private volButtons!: NodeListOf<HTMLButtonElement>;
   private btnPin!: HTMLButtonElement;
-  private btnSettings!: HTMLButtonElement;
-  private btnMinimize!: HTMLButtonElement;
+  private btnHide!: HTMLButtonElement;
   private btnClose!: HTMLButtonElement;
   private stepButtons!: NodeListOf<HTMLButtonElement>;
   private badgeWork!: HTMLElement;
@@ -48,11 +61,10 @@ export class VisualBarTimerApp {
   private lcdIconMute!: HTMLElement;
   private modeIndicator!: HTMLElement;
   private statusHint!: HTMLElement;
-  private settingsOverlay!: HTMLElement;
   private optColorBlack!: HTMLButtonElement;
   private optColorWhite!: HTMLButtonElement;
-  private chkCompact!: HTMLInputElement;
   private chkOntop!: HTMLInputElement;
+  private chkAutoHide!: HTMLInputElement;
   private chkOsNotify!: HTMLInputElement;
   private chkFlash!: HTMLInputElement;
 
@@ -61,6 +73,10 @@ export class VisualBarTimerApp {
   private resetHoldAnimFrame: number | null = null;
   private resetTriggeredAll = false;
   private lastRendered: TimerSnapshot | null = null;
+
+  constructor(options: VisualBarTimerAppOptions = {}) {
+    this.options = options;
+  }
 
   public async init(): Promise<void> {
     this.bindDom();
@@ -116,11 +132,78 @@ export class VisualBarTimerApp {
         prev.litBars !== next.litBars ||
         prev.displayRepeatCount !== next.displayRepeatCount ||
         prev.repeatIcon !== next.repeatIcon ||
-        prev.blinkTime !== next.blinkTime
+        prev.blinkTime !== next.blinkTime ||
+        prev.isRunning !== next.isRunning ||
+        prev.isAlarming !== next.isAlarming
       ) {
         this.render(next);
       }
     }, 100);
+  }
+
+  public showControlPanel(): void {
+    if (isElectronEnv()) {
+      void openControlWindow();
+    } else {
+      this.shellEl.classList.remove('is-panel-hidden');
+    }
+  }
+
+  public hideControlPanel(): void {
+    if (isElectronEnv()) {
+      void hideControlWindow();
+    } else {
+      this.shellEl.classList.add('is-panel-hidden');
+    }
+  }
+
+  public handleCommand(command: string): void {
+    const applyNormalPreset = (minutes: number) => {
+      if (this.engine.getSnapshot().mode !== 'normal') {
+        this.engine.pressMode();
+      }
+      if (this.engine.setNormalTimeDirectly(minutes * 60)) {
+        this.render();
+        this.schedulePersist();
+      }
+    };
+
+    switch (command) {
+      case 'start-stop': {
+        this.triggerStartStop();
+        return;
+      }
+      case 'reset':
+        if (this.engine.pressReset()) {
+          this.render();
+          this.schedulePersist();
+        }
+        return;
+      case 'preset-pomodoro':
+        if (this.engine.applyRepeatPreset(25 * 60, 5 * 60, 4)) {
+          this.render();
+          this.schedulePersist();
+        }
+        return;
+      case 'preset-60m':
+        applyNormalPreset(60);
+        return;
+      case 'preset-25m':
+        applyNormalPreset(25);
+        return;
+      case 'preset-15m':
+        applyNormalPreset(15);
+        return;
+      case 'toggle-always-on-top':
+        this.toggleAlwaysOnTop();
+        return;
+      case 'toggle-body-color':
+        this.setBodyColor(this.desktop.bodyColor === 'black' ? 'white' : 'black');
+        return;
+      case 'open-settings':
+        this.showControlPanel();
+        return;
+    }
   }
 
   private bindDom(): void {
@@ -140,8 +223,7 @@ export class VisualBarTimerApp {
     this.labelStartStop = q('label-start-stop');
     this.volButtons = document.querySelectorAll<HTMLButtonElement>('.vbt-vol-opt');
     this.btnPin = q('btn-pin');
-    this.btnSettings = q('btn-settings');
-    this.btnMinimize = q('btn-minimize');
+    this.btnHide = q('btn-hide');
     this.btnClose = q('btn-close');
     this.stepButtons = document.querySelectorAll<HTMLButtonElement>('.vbt-step-btn');
     this.badgeWork = q('badge-work');
@@ -150,11 +232,10 @@ export class VisualBarTimerApp {
     this.lcdIconMute = q('lcd-icon-mute');
     this.modeIndicator = q('mode-indicator');
     this.statusHint = q('status-hint');
-    this.settingsOverlay = q('settings-overlay');
     this.optColorBlack = q('opt-color-black');
     this.optColorWhite = q('opt-color-white');
-    this.chkCompact = q('chk-compact');
     this.chkOntop = q('chk-ontop');
+    this.chkAutoHide = q('chk-autohide');
     this.chkOsNotify = q('chk-os-notify');
     this.chkFlash = q('chk-flash');
 
@@ -178,9 +259,8 @@ export class VisualBarTimerApp {
     setHtml('icon-half-svg', LCD_ICONS.halfNotify);
     setHtml('icon-mute-svg', LCD_ICONS.mute);
     this.btnPin.innerHTML = LCD_ICONS.pin;
-    this.btnSettings.innerHTML = LCD_ICONS.settings;
-    this.btnMinimize.innerHTML = LCD_ICONS.minimize;
-    this.btnClose.innerHTML = LCD_ICONS.close;
+    this.btnHide.innerHTML = LCD_ICONS.close;
+    this.btnClose.innerHTML = LCD_ICONS.power;
   }
 
   private schedulePersist(): void {
@@ -199,6 +279,25 @@ export class VisualBarTimerApp {
     if (this.engine.adjustByDelta(delta)) {
       this.render();
       this.schedulePersist();
+    }
+  }
+
+  private setBodyColor(color: BodyColor): void {
+    this.desktop.bodyColor = color;
+    this.applyDesktopSettingsToDom();
+    this.render();
+    this.schedulePersist();
+  }
+
+  private triggerStartStop(): void {
+    const wasRunning = this.engine.getSnapshot().isRunning;
+    if (this.engine.pressStartStop()) {
+      const next = this.engine.getSnapshot();
+      this.render(next);
+      this.schedulePersist();
+      if (!wasRunning && next.isRunning && !next.isAlarming && this.desktop.autoHideControlOnStart) {
+        this.hideControlPanel();
+      }
     }
   }
 
@@ -227,10 +326,7 @@ export class VisualBarTimerApp {
 
     // スタート / ストップ / 決定
     this.btnStartStop.addEventListener('click', () => {
-      if (this.engine.pressStartStop()) {
-        this.render();
-        this.schedulePersist();
-      }
+      this.triggerStartStop();
     });
 
     // リセット（短押し＝リセット / 長押し＝オールリセット）
@@ -345,35 +441,25 @@ export class VisualBarTimerApp {
       );
     }
 
-    // デスクトップ操作ボタン
+    // ウィンドウ操作ボタン
     this.btnPin.addEventListener('click', () => this.toggleAlwaysOnTop());
-    this.btnSettings.addEventListener('click', () => this.toggleSettingsOverlay());
-    this.btnMinimize.addEventListener('click', () => void minimizeToTray());
+    this.btnHide.addEventListener('click', () => this.hideControlPanel());
     this.btnClose.addEventListener('click', () => void closeApplication());
 
-    // 設定オーバーレイ内イベント
-    document.getElementById('btn-settings-close')?.addEventListener('click', () => {
-      this.settingsOverlay.hidden = true;
-    });
-
-    const setBodyColor = (color: BodyColor) => {
-      this.desktop.bodyColor = color;
-      this.applyDesktopSettingsToDom();
-      this.schedulePersist();
-    };
-    this.optColorBlack.addEventListener('click', () => setBodyColor('black'));
-    this.optColorWhite.addEventListener('click', () => setBodyColor('white'));
-
-    this.chkCompact.addEventListener('change', () => {
-      this.desktop.compactControls = this.chkCompact.checked;
-      this.applyDesktopSettingsToDom();
-      this.schedulePersist();
-    });
+    // 設定項目
+    this.optColorBlack.addEventListener('click', () => this.setBodyColor('black'));
+    this.optColorWhite.addEventListener('click', () => this.setBodyColor('white'));
 
     this.chkOntop.addEventListener('change', () => {
       this.desktop.alwaysOnTop = this.chkOntop.checked;
       void applyAlwaysOnTop(this.desktop.alwaysOnTop);
       this.applyDesktopSettingsToDom();
+      this.render();
+      this.schedulePersist();
+    });
+
+    this.chkAutoHide.addEventListener('change', () => {
+      this.desktop.autoHideControlOnStart = this.chkAutoHide.checked;
       this.schedulePersist();
     });
 
@@ -388,27 +474,18 @@ export class VisualBarTimerApp {
     });
 
     // クイックプリセット
-    const applyNormalPreset = (minutes: number) => {
-      if (this.engine.getSnapshot().mode !== 'normal') {
-        this.engine.pressMode();
-      }
-      if (this.engine.setNormalTimeDirectly(minutes * 60)) {
-        this.settingsOverlay.hidden = true;
-        this.render();
-        this.schedulePersist();
-      }
-    };
-
     document.getElementById('preset-pomodoro')?.addEventListener('click', () => {
-      if (this.engine.applyRepeatPreset(25 * 60, 5 * 60, 4)) {
-        this.settingsOverlay.hidden = true;
-        this.render();
-        this.schedulePersist();
-      }
+      this.handleCommand('preset-pomodoro');
     });
-    document.getElementById('preset-60m')?.addEventListener('click', () => applyNormalPreset(60));
-    document.getElementById('preset-25m')?.addEventListener('click', () => applyNormalPreset(25));
-    document.getElementById('preset-15m')?.addEventListener('click', () => applyNormalPreset(15));
+    document.getElementById('preset-60m')?.addEventListener('click', () => {
+      this.handleCommand('preset-60m');
+    });
+    document.getElementById('preset-25m')?.addEventListener('click', () => {
+      this.handleCommand('preset-25m');
+    });
+    document.getElementById('preset-15m')?.addEventListener('click', () => {
+      this.handleCommand('preset-15m');
+    });
 
     // 右クリックでネイティブコンテキストメニューを表示
     this.shellEl.addEventListener('contextmenu', (e) => {
@@ -416,38 +493,9 @@ export class VisualBarTimerApp {
       void showNativeContextMenu();
     });
 
-    // システムトレイ・ネイティブメニューからのコマンド受信
+    // システムトレイ・オーバーレイ・ネイティブメニューからのコマンド受信
     subscribeTrayCommands((command) => {
-      switch (command) {
-        case 'start-stop':
-          this.engine.pressStartStop();
-          break;
-        case 'reset':
-          this.engine.pressReset();
-          break;
-        case 'preset-pomodoro':
-          this.engine.applyRepeatPreset(25 * 60, 5 * 60, 4);
-          break;
-        case 'preset-60m':
-          applyNormalPreset(60);
-          return;
-        case 'preset-15m':
-          applyNormalPreset(15);
-          return;
-        case 'toggle-always-on-top':
-          this.toggleAlwaysOnTop();
-          return;
-        case 'toggle-body-color':
-          setBodyColor(this.desktop.bodyColor === 'black' ? 'white' : 'black');
-          return;
-        case 'toggle-compact':
-          this.desktop.compactControls = !this.desktop.compactControls;
-          this.applyDesktopSettingsToDom();
-          this.schedulePersist();
-          return;
-      }
-      this.render();
-      this.schedulePersist();
+      this.handleCommand(command);
     });
 
     // キーボードショートカット
@@ -455,19 +503,15 @@ export class VisualBarTimerApp {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
         return;
       }
-      if (e.key === 'Escape' && !this.settingsOverlay.hidden) {
-        this.settingsOverlay.hidden = true;
-        return;
-      }
 
       switch (e.key) {
+        case 'Escape':
+          this.hideControlPanel();
+          break;
         case ' ':
         case 'Enter':
           e.preventDefault();
-          if (this.engine.pressStartStop()) {
-            this.render();
-            this.schedulePersist();
-          }
+          this.triggerStartStop();
           break;
         case 'ArrowUp':
         case '+':
@@ -553,35 +597,32 @@ export class VisualBarTimerApp {
     this.desktop.alwaysOnTop = !this.desktop.alwaysOnTop;
     void applyAlwaysOnTop(this.desktop.alwaysOnTop);
     this.applyDesktopSettingsToDom();
+    this.render();
     this.schedulePersist();
-  }
-
-  private toggleSettingsOverlay(): void {
-    this.settingsOverlay.hidden = !this.settingsOverlay.hidden;
   }
 
   private applyDesktopSettingsToDom(): void {
     this.shellEl.dataset.bodyColor = this.desktop.bodyColor;
-    this.shellEl.classList.toggle('is-compact', this.desktop.compactControls);
     this.btnPin.classList.toggle('is-pinned', this.desktop.alwaysOnTop);
 
     this.optColorBlack.classList.toggle('is-selected', this.desktop.bodyColor === 'black');
     this.optColorWhite.classList.toggle('is-selected', this.desktop.bodyColor === 'white');
-    this.chkCompact.checked = this.desktop.compactControls;
     this.chkOntop.checked = this.desktop.alwaysOnTop;
+    this.chkAutoHide.checked = Boolean(this.desktop.autoHideControlOnStart);
     this.chkOsNotify.checked = this.desktop.osNotification;
     this.chkFlash.checked = this.desktop.flashTaskbar;
   }
 
   private render(snapshot?: TimerSnapshot): void {
     const snap = snapshot ?? this.engine.getSnapshot();
+    const syncedAtEpochMs = Date.now();
     this.lastRendered = snap;
 
     // 明るさ反映
     this.shellEl.dataset.brightness = String(snap.brightness);
 
-    // 4色20目盛りバー
-    this.barDisplay.update(snap.litBars);
+    // 設定画面内のなめらかプレビューバー
+    this.barDisplay.sync(snap, syncedAtEpochMs);
 
     // 5桁タイマー液晶＆リピート数
     this.digitDisplay.update(
@@ -643,5 +684,14 @@ export class VisualBarTimerApp {
       const sign = d > 0 ? `+${d}` : String(d);
       btn.title = `${sign}${unitLabel}`;
     });
+
+    // 上部バー＆右下オーバーレイへリアルタイム同期
+    const payload: OverlaySyncPayload = {
+      snapshot: snap,
+      desktop: { ...this.desktop },
+      syncedAtEpochMs,
+    };
+    broadcastOverlayState(payload);
+    this.options.onStateSync?.(payload);
   }
 }

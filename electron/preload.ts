@@ -10,6 +10,12 @@ export interface ElectronVbtApi {
   closeApp: () => Promise<void>;
   showContextMenu: () => Promise<void>;
   onTrayCommand: (callback: (command: string) => void) => () => void;
+  broadcastState: (payload: unknown) => void;
+  getLatestState: () => Promise<unknown>;
+  onStateSync: (callback: (payload: unknown) => void) => () => void;
+  sendOverlayAction: (action: string) => Promise<void>;
+  openControlWindow: () => Promise<void>;
+  hideControlWindow: () => Promise<void>;
 }
 
 const api: ElectronVbtApi = {
@@ -28,6 +34,18 @@ const api: ElectronVbtApi = {
     ipcRenderer.on('vbt:tray-command', handler);
     return () => ipcRenderer.removeListener('vbt:tray-command', handler);
   },
+  broadcastState: (payload) => ipcRenderer.send('vbt:broadcast-state', payload),
+  getLatestState: () => ipcRenderer.invoke('vbt:get-latest-state'),
+  onStateSync: (callback) => {
+    const handler = (_event: Electron.IpcRendererEvent, payload: unknown) => {
+      callback(payload);
+    };
+    ipcRenderer.on('vbt:state-sync', handler);
+    return () => ipcRenderer.removeListener('vbt:state-sync', handler);
+  },
+  sendOverlayAction: (action) => ipcRenderer.invoke('vbt:overlay-action', action),
+  openControlWindow: () => ipcRenderer.invoke('vbt:open-control-window'),
+  hideControlWindow: () => ipcRenderer.invoke('vbt:hide-control-window'),
 };
 
 contextBridge.exposeInMainWorld('vbtDesktop', api);

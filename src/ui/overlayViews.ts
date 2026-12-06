@@ -1,0 +1,224 @@
+import { OverlaySyncPayload } from '../core/types';
+import { BarDisplay, getProgressZoneColor } from './barDisplay';
+import { LCD_ICONS } from './icons';
+import { TimerDigitDisplay } from './sevenSegment';
+
+/**
+ * 画面最上部・幅いっぱい・縦10px のなめらかプログレスバーオーバーレイ
+ */
+export class TopBarOverlayView {
+  private readonly root: HTMLElement;
+  private readonly barDisplay: BarDisplay;
+
+  constructor(container: HTMLElement) {
+    this.root = container;
+    this.barDisplay = new BarDisplay(container);
+  }
+
+  public applySync(payload: OverlaySyncPayload): void {
+    const { snapshot, desktop, syncedAtEpochMs } = payload;
+    this.root.dataset.brightness = String(snapshot.brightness);
+    this.root.dataset.bodyColor = desktop.bodyColor;
+    this.barDisplay.sync(snapshot, syncedAtEpochMs);
+  }
+
+  public destroy(): void {
+    this.barDisplay.destroy();
+  }
+}
+
+export interface CornerTimerCallbacks {
+  onStartStop: () => void;
+  onOpenSettings: () => void;
+  onContextMenu: () => void;
+}
+
+/**
+ * 画面右下・縦50px 透過最前面オーバーレイ（残り時間・状態・クイック操作）
+ */
+export class CornerTimerOverlayView {
+  private readonly root: HTMLElement;
+  private readonly pill: HTMLDivElement;
+  private readonly accentBar: HTMLDivElement;
+  private readonly digitDisplay: TimerDigitDisplay;
+  private readonly metaPhase: HTMLSpanElement;
+  private readonly metaRepeat: HTMLSpanElement;
+  private readonly metaMode: HTMLSpanElement;
+  private readonly iconHalf: HTMLSpanElement;
+  private readonly iconMute: HTMLSpanElement;
+  private readonly btnToggle: HTMLButtonElement;
+  private readonly btnSettings: HTMLButtonElement;
+
+  constructor(container: HTMLElement, callbacks: CornerTimerCallbacks) {
+    this.root = container;
+    container.innerHTML = '';
+
+    const pill = document.createElement('div');
+    pill.className = 'vbt-corner-pill';
+    pill.title = 'ダブルクリックまたは歯車で設定画面を開く / 右クリックでメニュー';
+
+    const accentBar = document.createElement('div');
+    accentBar.className = 'vbt-corner-accent';
+    accentBar.setAttribute('aria-hidden', 'true');
+
+    const mainCol = document.createElement('div');
+    mainCol.className = 'vbt-corner-main';
+
+    const digitsHost = document.createElement('div');
+    digitsHost.className = 'vbt-corner-digits';
+    this.digitDisplay = new TimerDigitDisplay(digitsHost);
+
+    const metaCol = document.createElement('div');
+    metaCol.className = 'vbt-corner-meta';
+
+    const metaTop = document.createElement('div');
+    metaTop.className = 'vbt-corner-meta-top';
+
+    const metaPhase = document.createElement('span');
+    metaPhase.className = 'vbt-corner-phase';
+
+    const metaRepeat = document.createElement('span');
+    metaRepeat.className = 'vbt-corner-repeat';
+
+    const metaMode = document.createElement('span');
+    metaMode.className = 'vbt-corner-mode';
+
+    metaTop.append(metaPhase, metaRepeat, metaMode);
+
+    const metaBottom = document.createElement('div');
+    metaBottom.className = 'vbt-corner-meta-icons';
+
+    const iconHalf = document.createElement('span');
+    iconHalf.className = 'vbt-corner-icon is-half';
+    iconHalf.title = '計測半分通知 ON';
+    iconHalf.innerHTML = `${LCD_ICONS.halfNotify}<span>1/2</span>`;
+
+    const iconMute = document.createElement('span');
+    iconMute.className = 'vbt-corner-icon is-mute';
+    iconMute.title = '消音中';
+    iconMute.innerHTML = LCD_ICONS.mute;
+
+    metaBottom.append(iconHalf, iconMute);
+    metaCol.append(metaTop, metaBottom);
+
+    mainCol.append(digitsHost, metaCol);
+
+    const actions = document.createElement('div');
+    actions.className = 'vbt-corner-actions';
+
+    const btnToggle = document.createElement('button');
+    btnToggle.type = 'button';
+    btnToggle.className = 'vbt-corner-btn is-toggle';
+    btnToggle.title = 'スタート / ストップ';
+    btnToggle.setAttribute('aria-label', 'スタート・ストップ');
+    btnToggle.innerHTML = LCD_ICONS.play;
+    btnToggle.addEventListener('click', (e) => {
+      e.stopPropagation();
+      callbacks.onStartStop();
+    });
+
+    const btnSettings = document.createElement('button');
+    btnSettings.type = 'button';
+    btnSettings.className = 'vbt-corner-btn is-settings';
+    btnSettings.title = '設定・操作画面を開く';
+    btnSettings.setAttribute('aria-label', '設定・操作画面を開く');
+    btnSettings.innerHTML = LCD_ICONS.settings;
+    btnSettings.addEventListener('click', (e) => {
+      e.stopPropagation();
+      callbacks.onOpenSettings();
+    });
+
+    actions.append(btnToggle, btnSettings);
+
+    pill.append(accentBar, mainCol, actions);
+    pill.addEventListener('dblclick', () => callbacks.onOpenSettings());
+    pill.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      callbacks.onContextMenu();
+    });
+
+    container.appendChild(pill);
+
+    this.pill = pill;
+    this.accentBar = accentBar;
+    this.metaPhase = metaPhase;
+    this.metaRepeat = metaRepeat;
+    this.metaMode = metaMode;
+    this.iconHalf = iconHalf;
+    this.iconMute = iconMute;
+    this.btnToggle = btnToggle;
+    this.btnSettings = btnSettings;
+  }
+
+  public applySync(payload: OverlaySyncPayload): void {
+    const { snapshot, desktop } = payload;
+
+    this.root.dataset.brightness = String(snapshot.brightness);
+    this.root.dataset.bodyColor = desktop.bodyColor;
+
+    this.digitDisplay.update(
+      snapshot.displayMinutes,
+      snapshot.displaySeconds,
+      null,
+      snapshot.blinkTime,
+    );
+
+    const zone = snapshot.isAlarming ? 'red' : getProgressZoneColor(snapshot.barProgress);
+    this.accentBar.dataset.zone = zone;
+    this.pill.classList.toggle('is-alarming', snapshot.isAlarming);
+    this.pill.classList.toggle('is-running', snapshot.isRunning && !snapshot.isAlarming);
+
+    // フェーズ / モード表示
+    if (snapshot.repeatIcon === 'work') {
+      this.metaPhase.className = 'vbt-corner-phase is-work is-visible';
+      this.metaPhase.innerHTML = `${LCD_ICONS.work}`;
+      this.metaPhase.title = '作業時間';
+      this.metaMode.classList.remove('is-visible');
+    } else if (snapshot.repeatIcon === 'break') {
+      this.metaPhase.className = 'vbt-corner-phase is-break is-visible';
+      this.metaPhase.innerHTML = `${LCD_ICONS.break}`;
+      this.metaPhase.title = '休憩時間';
+      this.metaMode.classList.remove('is-visible');
+    } else {
+      this.metaPhase.className = 'vbt-corner-phase';
+      this.metaPhase.innerHTML = '';
+      if (snapshot.barDirection === 'countup') {
+        this.metaMode.textContent = 'UP';
+        this.metaMode.classList.add('is-visible');
+      } else {
+        this.metaMode.textContent = '';
+        this.metaMode.classList.remove('is-visible');
+      }
+    }
+
+    if (snapshot.displayRepeatCount !== null) {
+      this.metaRepeat.textContent = `×${String(snapshot.displayRepeatCount).padStart(2, '0')}`;
+      this.metaRepeat.classList.add('is-visible');
+      this.metaRepeat.classList.toggle('is-blinking', snapshot.blinkRepeatCount);
+    } else {
+      this.metaRepeat.textContent = '';
+      this.metaRepeat.classList.remove('is-visible', 'is-blinking');
+    }
+
+    this.iconHalf.classList.toggle('is-on', snapshot.showHalfNotifyIcon);
+    this.iconMute.classList.toggle('is-on', snapshot.showMuteIcon);
+
+    // クイックトグルボタンのアイコン状態
+    if (snapshot.isAlarming) {
+      this.btnToggle.innerHTML = LCD_ICONS.stop;
+      this.btnToggle.title = 'アラーム停止';
+      this.btnToggle.classList.add('is-alarming');
+      this.btnToggle.classList.remove('is-running');
+    } else if (snapshot.isRunning) {
+      this.btnToggle.innerHTML = LCD_ICONS.pause;
+      this.btnToggle.title = '一時停止';
+      this.btnToggle.classList.add('is-running');
+      this.btnToggle.classList.remove('is-alarming');
+    } else {
+      this.btnToggle.innerHTML = LCD_ICONS.play;
+      this.btnToggle.title = 'スタート';
+      this.btnToggle.classList.remove('is-running', 'is-alarming');
+    }
+    this.btnSettings.title = '設定・操作画面を開く';
+  }
+}

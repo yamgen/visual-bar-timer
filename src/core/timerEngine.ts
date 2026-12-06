@@ -1,4 +1,10 @@
-import { computeCountdownBars, computeCountupBars, splitMinutesSeconds } from './barMath';
+import {
+  computeCountdownBars,
+  computeCountdownProgress,
+  computeCountupBars,
+  computeCountupProgress,
+  splitMinutesSeconds,
+} from './barMath';
 import {
   ALARM_COMPLETE_MS,
   ALARM_PHASE_SWITCH_MS,
@@ -835,6 +841,10 @@ export class TimerEngine {
     const now = this.clock.now();
     let displayTotalSeconds = 0;
     let litBars = 0;
+    let barProgress = 0;
+    let remainingMsOut = 0;
+    let elapsedMsOut = 0;
+    let totalMsOut = 0;
     let barDirection: 'countdown' | 'countup' = 'countdown';
     let activeDialUnit: DialUnit | null = null;
     let blinkTime = false;
@@ -849,6 +859,7 @@ export class TimerEngine {
       case 'normal-idle': {
         displayTotalSeconds = 0;
         litBars = 0;
+        barProgress = 0;
         activeDialUnit = this.dialUnit;
         statusLabel = '通常計測：待機（スタートでカウントアップ / 右ボタンで時間設定）';
         break;
@@ -857,6 +868,9 @@ export class TimerEngine {
       case 'normal-set': {
         displayTotalSeconds = this.normalSetSeconds;
         litBars = TOTAL_BARS;
+        barProgress = 1;
+        totalMsOut = this.normalSetSeconds * 1000;
+        remainingMsOut = totalMsOut;
         activeDialUnit = this.dialUnit;
         statusLabel = '通常計測：カウントダウン待機';
         break;
@@ -866,6 +880,9 @@ export class TimerEngine {
         const remainingMs = Math.max(0, this.phaseTotalMs - this.getCurrentElapsedMs(now));
         displayTotalSeconds = Math.ceil(remainingMs / 1000);
         litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        barProgress = computeCountdownProgress(remainingMs, this.phaseTotalMs);
+        remainingMsOut = remainingMs;
+        totalMsOut = this.phaseTotalMs;
         isRunning = true;
         statusLabel = '通常計測：カウントダウン中';
         break;
@@ -875,17 +892,21 @@ export class TimerEngine {
         const remainingMs = Math.max(0, this.phaseTotalMs - this.accumulatedElapsedMs);
         displayTotalSeconds = Math.ceil(remainingMs / 1000);
         litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        barProgress = computeCountdownProgress(remainingMs, this.phaseTotalMs);
+        remainingMsOut = remainingMs;
+        totalMsOut = this.phaseTotalMs;
         statusLabel = '通常計測：一時停止中';
         break;
       }
 
       case 'normal-countup-run': {
-        const elapsedMs = Math.min(
-          MAX_COUNTUP_SECONDS * 1000,
-          this.getCurrentElapsedMs(now),
-        );
+        const maxMs = MAX_COUNTUP_SECONDS * 1000;
+        const elapsedMs = Math.min(maxMs, this.getCurrentElapsedMs(now));
         displayTotalSeconds = Math.floor(elapsedMs / 1000);
         litBars = computeCountupBars(elapsedMs);
+        barProgress = computeCountupProgress(elapsedMs);
+        elapsedMsOut = elapsedMs;
+        totalMsOut = maxMs;
         barDirection = 'countup';
         isRunning = true;
         statusLabel = '通常計測：カウントアップ中';
@@ -893,9 +914,13 @@ export class TimerEngine {
       }
 
       case 'normal-countup-pause': {
-        const elapsedMs = Math.min(MAX_COUNTUP_SECONDS * 1000, this.accumulatedElapsedMs);
+        const maxMs = MAX_COUNTUP_SECONDS * 1000;
+        const elapsedMs = Math.min(maxMs, this.accumulatedElapsedMs);
         displayTotalSeconds = Math.floor(elapsedMs / 1000);
         litBars = computeCountupBars(elapsedMs);
+        barProgress = computeCountupProgress(elapsedMs);
+        elapsedMsOut = elapsedMs;
+        totalMsOut = maxMs;
         barDirection = 'countup';
         statusLabel = '通常計測：カウントアップ一時停止中';
         break;
@@ -904,6 +929,8 @@ export class TimerEngine {
       case 'normal-alarm-cd': {
         displayTotalSeconds = 0;
         litBars = 0;
+        barProgress = 0;
+        totalMsOut = this.phaseTotalMs;
         blinkTime = true;
         isRunning = true;
         isAlarming = true;
@@ -912,8 +939,12 @@ export class TimerEngine {
       }
 
       case 'normal-alarm-cu': {
+        const maxMs = MAX_COUNTUP_SECONDS * 1000;
         displayTotalSeconds = MAX_COUNTUP_SECONDS;
         litBars = TOTAL_BARS;
+        barProgress = 1;
+        elapsedMsOut = maxMs;
+        totalMsOut = maxMs;
         barDirection = 'countup';
         blinkTime = true;
         isRunning = true;
@@ -925,6 +956,7 @@ export class TimerEngine {
       case 'repeat-init': {
         displayTotalSeconds = 0;
         litBars = 0;
+        barProgress = 0;
         repeatIcon = 'work';
         activeDialUnit = this.dialUnit;
         statusLabel = 'リピート計測：作業時間を設定してください';
@@ -934,6 +966,9 @@ export class TimerEngine {
       case 'repeat-set-work': {
         displayTotalSeconds = this.repeatWorkSeconds;
         litBars = this.repeatWorkSeconds > 0 ? TOTAL_BARS : 0;
+        barProgress = this.repeatWorkSeconds > 0 ? 1 : 0;
+        totalMsOut = this.repeatWorkSeconds * 1000;
+        remainingMsOut = totalMsOut;
         repeatIcon = 'work';
         activeDialUnit = this.dialUnit;
         blinkTime = true;
@@ -944,6 +979,9 @@ export class TimerEngine {
       case 'repeat-set-break': {
         displayTotalSeconds = this.repeatBreakSeconds;
         litBars = this.repeatBreakSeconds > 0 ? TOTAL_BARS : 0;
+        barProgress = this.repeatBreakSeconds > 0 ? 1 : 0;
+        totalMsOut = this.repeatBreakSeconds * 1000;
+        remainingMsOut = totalMsOut;
         repeatIcon = 'break';
         activeDialUnit = this.dialUnit;
         blinkTime = true;
@@ -954,6 +992,9 @@ export class TimerEngine {
       case 'repeat-set-count': {
         displayTotalSeconds = this.repeatWorkSeconds;
         litBars = TOTAL_BARS;
+        barProgress = 1;
+        totalMsOut = this.repeatWorkSeconds * 1000;
+        remainingMsOut = totalMsOut;
         repeatIcon = 'work';
         displayRepeatCount = this.repeatCount;
         blinkRepeatCount = true;
@@ -964,6 +1005,9 @@ export class TimerEngine {
       case 'repeat-ready': {
         displayTotalSeconds = this.repeatWorkSeconds;
         litBars = TOTAL_BARS;
+        barProgress = 1;
+        totalMsOut = this.repeatWorkSeconds * 1000;
+        remainingMsOut = totalMsOut;
         repeatIcon = 'work';
         displayRepeatCount = this.repeatCount;
         statusLabel = 'リピート計測：待機（スタートで計測開始）';
@@ -974,6 +1018,9 @@ export class TimerEngine {
         const remainingMs = Math.max(0, this.phaseTotalMs - this.getCurrentElapsedMs(now));
         displayTotalSeconds = Math.ceil(remainingMs / 1000);
         litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        barProgress = computeCountdownProgress(remainingMs, this.phaseTotalMs);
+        remainingMsOut = remainingMs;
+        totalMsOut = this.phaseTotalMs;
         repeatIcon = 'work';
         displayRepeatCount = this.remainingRepeatCount;
         isRunning = true;
@@ -985,6 +1032,9 @@ export class TimerEngine {
         const remainingMs = Math.max(0, this.phaseTotalMs - this.getCurrentElapsedMs(now));
         displayTotalSeconds = Math.ceil(remainingMs / 1000);
         litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        barProgress = computeCountdownProgress(remainingMs, this.phaseTotalMs);
+        remainingMsOut = remainingMs;
+        totalMsOut = this.phaseTotalMs;
         repeatIcon = 'break';
         displayRepeatCount = this.remainingRepeatCount;
         isRunning = true;
@@ -996,6 +1046,9 @@ export class TimerEngine {
         const remainingMs = Math.max(0, this.phaseTotalMs - this.accumulatedElapsedMs);
         displayTotalSeconds = Math.ceil(remainingMs / 1000);
         litBars = computeCountdownBars(remainingMs, this.phaseTotalMs);
+        barProgress = computeCountdownProgress(remainingMs, this.phaseTotalMs);
+        remainingMsOut = remainingMs;
+        totalMsOut = this.phaseTotalMs;
         repeatIcon = this.activeRepeatPhase;
         displayRepeatCount = this.remainingRepeatCount;
         statusLabel =
@@ -1008,6 +1061,8 @@ export class TimerEngine {
       case 'repeat-phase-alarm': {
         displayTotalSeconds = 0;
         litBars = 0;
+        barProgress = 0;
+        totalMsOut = this.phaseTotalMs;
         repeatIcon = this.activeRepeatPhase;
         displayRepeatCount = this.remainingRepeatCount;
         blinkTime = true;
@@ -1023,6 +1078,8 @@ export class TimerEngine {
       case 'repeat-done-alarm': {
         displayTotalSeconds = 0;
         litBars = 0;
+        barProgress = 0;
+        totalMsOut = this.phaseTotalMs;
         repeatIcon = 'work';
         displayRepeatCount = 1;
         blinkTime = true;
@@ -1041,6 +1098,10 @@ export class TimerEngine {
       displayMinutes: minutes,
       displaySeconds: seconds,
       litBars,
+      barProgress,
+      remainingMs: remainingMsOut,
+      elapsedMs: elapsedMsOut,
+      totalMs: totalMsOut,
       barDirection,
       activeDialUnit,
       blinkTime,

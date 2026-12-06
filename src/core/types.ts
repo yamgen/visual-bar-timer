@@ -56,6 +56,7 @@ export interface DesktopSettings {
   bodyColor: BodyColor;
   alwaysOnTop: boolean;
   compactControls: boolean;
+  autoHideControlOnStart?: boolean;
   osNotification: boolean;
   flashTaskbar: boolean;
   windowBounds?: {
@@ -80,6 +81,14 @@ export interface TimerSnapshot {
   displaySeconds: number;
   /** 点灯する目盛り個数 (0..20) */
   litBars: number;
+  /** なめらかなバー表示用の進捗率 (0.0..1.0) */
+  barProgress: number;
+  /** 現在の残り時間 (ms, カウントダウン系以外では 0) */
+  remainingMs: number;
+  /** 現在の経過時間 (ms, カウントアップ系以外では 0) */
+  elapsedMs: number;
+  /** 現在のフェーズ総時間 (ms) */
+  totalMs: number;
   /** カウントアップ表示方向かどうか (左→右で増加 / 右→左で減少) */
   barDirection: 'countdown' | 'countup';
   /** 時間設定可能な状態で選択中の位。設定不可時は null */
@@ -112,6 +121,14 @@ export interface TimerSnapshot {
   isAlarming: boolean;
   /** 現在の状態説明（ツールチップ・アクセシビリティ用） */
   statusLabel: string;
+}
+
+export type AppViewMode = 'bar' | 'timer' | 'control' | 'preview';
+
+export interface OverlaySyncPayload {
+  snapshot: TimerSnapshot;
+  desktop: DesktopSettings;
+  syncedAtEpochMs: number;
 }
 
 export interface Clock {

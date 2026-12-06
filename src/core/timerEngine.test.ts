@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { computeCountdownBars, computeCountupBars, formatVbtTime } from './barMath';
+import {
+  computeCountdownBars,
+  computeCountdownProgress,
+  computeCountupBars,
+  computeCountupProgress,
+  formatVbtTime,
+} from './barMath';
 import { TimerEngine } from './timerEngine';
 import {
   ALARM_COMPLETE_MS,
@@ -46,6 +52,19 @@ describe('barMath (4色20目盛り計算)', () => {
     expect(formatVbtTime(60 * 60)).toBe('60M00S');
     expect(formatVbtTime(MAX_COUNTDOWN_SECONDS)).toBe('199M59S');
     expect(formatVbtTime(MAX_COUNTUP_SECONDS)).toBe('199M59S');
+  });
+
+  it('なめらかバー進捗率 (0.0..1.0): カウントダウンとカウントアップの連続計算', () => {
+    expect(computeCountdownProgress(10_000, 10_000)).toBe(1);
+    expect(computeCountdownProgress(7_500, 10_000)).toBeCloseTo(0.75, 5);
+    expect(computeCountdownProgress(5_000, 10_000)).toBeCloseTo(0.5, 5);
+    expect(computeCountdownProgress(250, 10_000)).toBeCloseTo(0.025, 5);
+    expect(computeCountdownProgress(0, 10_000)).toBe(0);
+    expect(computeCountdownProgress(5_000, 0)).toBe(0);
+
+    expect(computeCountupProgress(0)).toBe(0);
+    expect(computeCountupProgress((MAX_COUNTUP_SECONDS * 1000) / 2)).toBeCloseTo(0.5, 5);
+    expect(computeCountupProgress(MAX_COUNTUP_SECONDS * 1000)).toBe(1);
   });
 });
 
@@ -380,5 +399,22 @@ describe('TimerEngine - リピート計測モード', () => {
     expect(engine.getSnapshot().mode).toBe('repeat');
     expect(engine.getSnapshot().displayMinutes).toBe(25);
     expect(engine.getSnapshot().displayRepeatCount).toBe(4);
+  });
+
+  it('カウントダウン実行中はサブ秒単位で barProgress と remainingMs が連続減少する', () => {
+    const clock = new FakeClock();
+    const engine = new TimerEngine(undefined, clock);
+
+    engine.setNormalTimeDirectly(10); // 10秒
+    expect(engine.getSnapshot().barProgress).toBe(1);
+    expect(engine.getSnapshot().totalMs).toBe(10_000);
+
+    engine.pressStartStop();
+    clock.advance(2_500); // 2.5秒経過 → 残り7.5秒
+    engine.tick();
+    const snap = engine.getSnapshot();
+    expect(snap.remainingMs).toBe(7_500);
+    expect(snap.totalMs).toBe(10_000);
+    expect(snap.barProgress).toBeCloseTo(0.75, 5);
   });
 });
