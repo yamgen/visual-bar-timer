@@ -1,10 +1,18 @@
 import { OverlaySyncPayload } from '../core/types';
 import { BarDisplay, getProgressZoneColor } from './barDisplay';
+import {
+  endTimerWindowDrag,
+  isElectronEnv,
+  moveTimerWindowDrag,
+  startTimerWindowDrag,
+} from './desktopBridge';
 import { LCD_ICONS } from './icons';
 import { TimerDigitDisplay } from './sevenSegment';
 
+const DRAG_THRESHOLD_PX = 3;
+
 /**
- * 画面最上部・幅いっぱい・縦10px のなめらかプログレスバーオーバーレイ
+ * 画面上部または下部・幅いっぱい・縦10px のなめらかプログレスバーオーバーレイ
  */
 export class TopBarOverlayView {
   private readonly root: HTMLElement;
@@ -17,8 +25,10 @@ export class TopBarOverlayView {
 
   public applySync(payload: OverlaySyncPayload): void {
     const { snapshot, desktop, syncedAtEpochMs } = payload;
-    this.root.dataset.brightness = String(snapshot.brightness);
     this.root.dataset.bodyColor = desktop.bodyColor;
+    this.root.dataset.barPosition = desktop.barPosition;
+    this.root.style.setProperty('--bar-opacity', String(desktop.barOpacity));
+    this.root.style.setProperty('--bar-thickness', `${desktop.barThickness}px`);
     this.barDisplay.sync(snapshot, syncedAtEpochMs);
   }
 
@@ -34,7 +44,7 @@ export interface CornerTimerCallbacks {
 }
 
 /**
- * 画面右下・縦50px 透過最前面オーバーレイ（残り時間・状態・クイック操作）
+ * 画面右下（ドラッグ移動対応）・縦50px 透過最前面オーバーレイ
  */
 export class CornerTimerOverlayView {
   private readonly root: HTMLElement;
@@ -55,7 +65,7 @@ export class CornerTimerOverlayView {
 
     const pill = document.createElement('div');
     pill.className = 'vbt-corner-pill';
-    pill.title = 'ダブルクリックまたは歯車で設定画面を開く / 右クリックでメニュー';
+    pill.title = 'ドラッグで位置調整 / ダブルクリック・歯車で設定画面を開く / 右クリックでメニュー';
 
     const accentBar = document.createElement('div');
     accentBar.className = 'vbt-corner-accent';
@@ -131,11 +141,16 @@ export class CornerTimerOverlayView {
     actions.append(btnToggle, btnSettings);
 
     pill.append(accentBar, mainCol, actions);
-    pill.addEventListener('dblclick', () => callbacks.onOpenSettings());
+    pill.addEventListener('dblclick', (e) => {
+      if ((e.target as HTMLElement)?.closest('button')) return;
+      callbacks.onOpenSettings();
+    });
     pill.addEventListener('contextmenu', (e) => {
       e.preventDefault();
       callbacks.onContextMenu();
     });
+
+    this.bindDragBehavior(pill);
 
     container.appendChild(pill);
 
@@ -150,11 +165,91 @@ export class CornerTimerOverlayView {
     this.btnSettings = btnSettings;
   }
 
+  private bindDragBehavior(pill: HTMLDivElement): void {
+    let pointerId: number | null = null;
+    let startClientX = 0;
+    let startClientY = 0;
+    let startLeft = 0;
+    let startTop = 0;
+    let dragging = false;
+
+    pill.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      if ((e.target as HTMLElement)?.closest('button')) return;
+
+      pointerId = e.pointerId;
+      startClientX = e.clientX;
+      startClientY = e.clientY;
+      dragging = false;
+
+      if (!isElectronEnv()) {
+        const rect = this.root.getBoundingClientRect();
+        startLeft = rect.left;
+        startTop = rect.top;
+      }
+
+      pill.setPointerCapture(e.pointerId);
+    });
+
+    pill.addEventListener('pointermove', (e) => {
+      if (pointerId === null || e.pointerId !== pointerId) return;
+
+      const dx = e.clientX - startClientX;
+      const dy = e.clientY - startClientY;
+
+      if (!dragging) {
+        if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+        dragging = true;
+        pill.classList.add('is-dragging');
+        if (isElectronEnv()) {
+          startTimerWindowDrag();
+        }
+      }
+
+      if (isElectronEnv()) {
+        moveTimerWindowDrag();
+      } else {
+        const rect = this.root.getBoundingClientRect();
+        const maxLeft = Math.max(0, window.innerWidth - rect.width);
+        const maxTop = Math.max(0, window.innerHeight - rect.height);
+        const nextLeft = Math.max(0, Math.min(maxLeft, startLeft + dx));
+        const nextTop = Math.max(0, Math.min(maxTop, startTop + dy));
+        this.root.style.left = `${Math.round(nextLeft)}px`;
+        this.root.style.top = `${Math.round(nextTop)}px`;
+        this.root.style.right = 'auto';
+        this.root.style.bottom = 'auto';
+      }
+    });
+
+    const finishDrag = (e: PointerEvent) => {
+      if (pointerId === null || e.pointerId !== pointerId) return;
+      if (pill.hasPointerCapture(e.pointerId)) {
+        pill.releasePointerCapture(e.pointerId);
+      }
+      if (dragging && isElectronEnv()) {
+        endTimerWindowDrag();
+      }
+      pill.classList.remove('is-dragging');
+      pointerId = null;
+      dragging = false;
+    };
+
+    pill.addEventListener('pointerup', finishDrag);
+    pill.addEventListener('pointercancel', finishDrag);
+  }
+
+  public resetPreviewPosition(): void {
+    this.root.style.left = '';
+    this.root.style.top = '';
+    this.root.style.right = '';
+    this.root.style.bottom = '';
+  }
+
   public applySync(payload: OverlaySyncPayload): void {
     const { snapshot, desktop } = payload;
 
-    this.root.dataset.brightness = String(snapshot.brightness);
     this.root.dataset.bodyColor = desktop.bodyColor;
+    this.root.style.setProperty('--timer-opacity', String(desktop.timerOpacity));
 
     this.digitDisplay.update(
       snapshot.displayMinutes,

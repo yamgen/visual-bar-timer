@@ -1,7 +1,7 @@
 export type TimerMode = 'normal' | 'repeat';
 export type VolumeLevel = 'high' | 'low' | 'mute';
-export type BrightnessLevel = 1 | 2 | 3;
 export type BodyColor = 'black' | 'white';
+export type BarPosition = 'top' | 'bottom';
 export type DialUnit = 'seconds' | 'minutes';
 export type RepeatPhase = 'work' | 'break';
 
@@ -42,14 +42,13 @@ export type EngineEvent =
 
 export interface PersistedTimerState {
   mode: TimerMode;
-  normalSetSeconds: number; // 0 or 10..11990 (step 10)
-  repeatWorkSeconds: number; // 0 or 10..11990 (step 10)
-  repeatBreakSeconds: number; // 0 or 10..11990 (step 10)
+  normalSetSeconds: number; // 0 or 1..11999
+  repeatWorkSeconds: number; // 0 or 1..11999
+  repeatBreakSeconds: number; // 0 or 1..11999
   repeatCount: number; // 1..99
   repeatConfigured: boolean;
   halfNotifyEnabled: boolean;
   volume: VolumeLevel;
-  brightness: BrightnessLevel;
 }
 
 export interface DesktopSettings {
@@ -57,6 +56,10 @@ export interface DesktopSettings {
   alwaysOnTop: boolean;
   compactControls: boolean;
   autoHideControlOnStart?: boolean;
+  barPosition: BarPosition;
+  barThickness: number;
+  barOpacity: number;
+  timerOpacity: number;
   osNotification: boolean;
   flashTaskbar: boolean;
   windowBounds?: {
@@ -64,6 +67,10 @@ export interface DesktopSettings {
     y: number;
     width: number;
     height: number;
+  };
+  timerPosition?: {
+    x: number;
+    y: number;
   };
 }
 
@@ -109,8 +116,6 @@ export interface TimerSnapshot {
   showMuteIcon: boolean;
   /** 現在の音量設定 */
   volume: VolumeLevel;
-  /** バックライト明るさ (1..3) */
-  brightness: BrightnessLevel;
   /** 現在モード切替可能か */
   canSwitchMode: boolean;
   /** 現在 +/- 時間・リピート数ボタンで調整可能か */

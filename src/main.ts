@@ -71,6 +71,9 @@ async function bootstrap(): Promise<void> {
       topBarView?.applySync(payload);
       cornerView?.applySync(payload);
     },
+    onResetTimerPosition: () => {
+      cornerView?.resetPreviewPosition();
+    },
   });
   appRef = app;
   await app.init();

@@ -10,18 +10,18 @@
     <title>Visual Bar Timer Plus (VBT20)</title>
     <meta
       name="description"
-      content="キングジム ビジュアルバータイマー プラス (VBT20) の機能を再現した、画面上部バー＆右下透過表示対応デスクトップタイマー"
+      content="キングジム ビジュアルバータイマー プラス (VBT20) の機能を再現した、画面上下バー＆透過タイマー表示対応デスクトップタイマー"
     />
   </head>
   <body data-view="preview">
-    <!-- 1. 画面上部・幅いっぱい・縦10pxのなめらかバーオーバーレイ -->
-    <div id="top-bar-overlay" class="vbt-top-bar-overlay" data-brightness="2" data-body-color="black"></div>
+    <!-- 1. 画面上部または下部・幅いっぱい・縦10pxのなめらかバーオーバーレイ -->
+    <div id="top-bar-overlay" class="vbt-top-bar-overlay" data-body-color="black" data-bar-position="top"></div>
 
-    <!-- 2. 画面右下・縦50pxの透過最前面タイマーオーバーレイ -->
-    <div id="corner-timer-overlay" class="vbt-corner-timer-overlay" data-brightness="2" data-body-color="black"></div>
+    <!-- 2. 画面右下（ドラッグ移動対応）・縦50pxの透過最前面タイマーオーバーレイ -->
+    <div id="corner-timer-overlay" class="vbt-corner-timer-overlay" data-body-color="black"></div>
 
     <!-- 3. 設定・操作ウィンドウ（必要時のみ表示、閉じてもバーと残り時間は継続表示） -->
-    <div id="app" class="vbt-control-shell" data-body-color="black" data-brightness="2">
+    <div id="app" class="vbt-control-shell" data-body-color="black">
       <div class="vbt-control-window">
         <!-- タイトルバー（ドラッグ移動可能） -->
         <header class="vbt-window-header">
@@ -48,7 +48,7 @@
               type="button"
               id="btn-hide"
               class="vbt-icon-btn"
-              title="設定画面を隠す（上部バーと右下タイマーは表示継続）"
+              title="設定画面を隠す（バーと時間表示は表示継続）"
               aria-label="設定画面を隠す"
             ></button>
             <button
@@ -199,17 +199,6 @@
                 <span class="vbt-btn-label">1/2通知</span>
               </button>
 
-              <button
-                type="button"
-                id="btn-brightness"
-                class="vbt-btn"
-                title="明るさ変更 (B) — 3段階"
-                aria-label="明るさ変更"
-              >
-                <span class="vbt-btn-icon" id="icon-brightness"></span>
-                <span class="vbt-btn-label">明るさ</span>
-              </button>
-
               <div
                 class="vbt-vol-switch"
                 id="vol-switch"
@@ -245,17 +234,67 @@
                   <button type="button" class="vbt-seg-btn" id="opt-color-white" data-color="white">シロ</button>
                 </div>
               </div>
+
+              <div class="vbt-setting-row">
+                <span class="vbt-setting-label">バー配置</span>
+                <div class="vbt-seg-control">
+                  <button type="button" class="vbt-seg-btn" id="opt-bar-top" data-bar-pos="top">上部</button>
+                  <button type="button" class="vbt-seg-btn" id="opt-bar-bottom" data-bar-pos="bottom">下部</button>
+                </div>
+              </div>
+
+              <label class="vbt-slider-row">
+                <span class="vbt-setting-label">バー太さ</span>
+                <input
+                  type="range"
+                  id="range-bar-thickness"
+                  class="vbt-range"
+                  min="4"
+                  max="32"
+                  step="1"
+                  value="10"
+                />
+                <span class="vbt-slider-val" id="val-bar-thickness">10px</span>
+              </label>
+
+              <label class="vbt-slider-row">
+                <span class="vbt-setting-label">バー透過度</span>
+                <input
+                  type="range"
+                  id="range-bar-opacity"
+                  class="vbt-range"
+                  min="15"
+                  max="100"
+                  step="5"
+                  value="90"
+                />
+                <span class="vbt-slider-val" id="val-bar-opacity">90%</span>
+              </label>
+
+              <label class="vbt-slider-row">
+                <span class="vbt-setting-label">時間透過度</span>
+                <input
+                  type="range"
+                  id="range-timer-opacity"
+                  class="vbt-range"
+                  min="15"
+                  max="100"
+                  step="5"
+                  value="85"
+                />
+                <span class="vbt-slider-val" id="val-timer-opacity">85%</span>
+              </label>
+            </div>
+
+            <div class="vbt-settings-col">
               <label class="vbt-check-row">
                 <input type="checkbox" id="chk-ontop" />
-                <span>バー・残り時間を常に最前面に表示 (T)</span>
+                <span>バー・時間表示を常に最前面に表示 (T)</span>
               </label>
               <label class="vbt-check-row">
                 <input type="checkbox" id="chk-autohide" />
                 <span>スタート時に設定画面を自動で隠す</span>
               </label>
-            </div>
-
-            <div class="vbt-settings-col">
               <label class="vbt-check-row">
                 <input type="checkbox" id="chk-os-notify" />
                 <span>完了・切替時にデスクトップ通知</span>
@@ -264,8 +303,9 @@
                 <input type="checkbox" id="chk-flash" />
                 <span>完了時にタスクバーを点滅</span>
               </label>
-              <div class="vbt-shortcut-note">
-                Space:開始/停止 · ↑↓:±1 · Shift+↑↓:±10 · ←→:分/秒 · M:モード · R:リセット
+              <div class="vbt-pos-reset-row">
+                <span class="vbt-shortcut-note">時間表示はドラッグで位置調整可</span>
+                <button type="button" class="vbt-mini-btn" id="btn-reset-timer-pos">右下に戻す</button>
               </div>
             </div>
           </section>

@@ -8,7 +8,6 @@ import {
 import {
   ALARM_COMPLETE_MS,
   ALARM_PHASE_SWITCH_MS,
-  BrightnessLevel,
   Clock,
   DialUnit,
   EngineEvent,
@@ -36,7 +35,6 @@ export const DEFAULT_PERSISTED_TIMER_STATE: PersistedTimerState = {
   repeatConfigured: false,
   halfNotifyEnabled: false,
   volume: 'low',
-  brightness: 2,
 };
 
 function sanitizeCountdownSeconds(val: unknown): number {
@@ -51,10 +49,6 @@ function sanitizeRepeatCount(val: unknown): number {
 
 function sanitizeVolume(val: unknown): VolumeLevel {
   return val === 'high' || val === 'low' || val === 'mute' ? val : 'low';
-}
-
-function sanitizeBrightness(val: unknown): BrightnessLevel {
-  return val === 1 || val === 2 || val === 3 ? val : 2;
 }
 
 function sanitizeMode(val: unknown): TimerMode {
@@ -74,7 +68,6 @@ export class TimerEngine {
   private repeatConfigured = false;
   private halfNotifyEnabled = false;
   private volume: VolumeLevel = 'low';
-  private brightness: BrightnessLevel = 2;
 
   // ランタイム状態
   private state: TimerStateKind = 'normal-idle';
@@ -112,7 +105,6 @@ export class TimerEngine {
         this.repeatBreakSeconds >= 1;
       this.halfNotifyEnabled = Boolean(initial.halfNotifyEnabled);
       this.volume = sanitizeVolume(initial.volume);
-      this.brightness = sanitizeBrightness(initial.brightness);
     }
     this.syncIdleStateForMode();
   }
@@ -138,7 +130,6 @@ export class TimerEngine {
       repeatConfigured: this.repeatConfigured,
       halfNotifyEnabled: this.halfNotifyEnabled,
       volume: this.volume,
-      brightness: this.brightness,
     };
   }
 
@@ -180,13 +171,6 @@ export class TimerEngine {
     this.syncIdleStateForMode();
     this.emit({ type: 'button-beep' });
     return true;
-  }
-
-  public pressBrightness(): BrightnessLevel {
-    // 1 -> 2 -> 3 -> 1
-    this.brightness = this.brightness === 3 ? 1 : ((this.brightness + 1) as BrightnessLevel);
-    this.emit({ type: 'button-beep' });
-    return this.brightness;
   }
 
   public pressHalfNotify(): boolean {
@@ -1112,7 +1096,6 @@ export class TimerEngine {
       halfNotifyEnabled: this.halfNotifyEnabled,
       showMuteIcon: this.volume === 'mute',
       volume: this.volume,
-      brightness: this.brightness,
       canSwitchMode: this.canSwitchMode(),
       canAdjust: this.canAdjust(),
       isRunning,

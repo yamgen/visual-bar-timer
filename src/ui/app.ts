@@ -1,6 +1,7 @@
 import { SoundEngine } from '../audio/soundEngine';
 import { TimerEngine } from '../core/timerEngine';
 import {
+  BarPosition,
   BodyColor,
   DesktopSettings,
   OverlaySyncPayload,
@@ -10,12 +11,15 @@ import {
 import { BarDisplay } from './barDisplay';
 import {
   applyAlwaysOnTop,
+  applyBarPosition,
+  applyBarThickness,
   broadcastOverlayState,
   closeApplication,
   hideControlWindow,
   isElectronEnv,
   loadFullConfig,
   openControlWindow,
+  resetTimerWindowPosition,
   saveFullConfig,
   sendDesktopNotification,
   setTaskbarFlash,
@@ -29,6 +33,7 @@ const ALL_RESET_HOLD_MS = 650;
 
 export interface VisualBarTimerAppOptions {
   onStateSync?: (payload: OverlaySyncPayload) => void;
+  onResetTimerPosition?: () => void;
 }
 
 export class VisualBarTimerApp {
@@ -43,7 +48,6 @@ export class VisualBarTimerApp {
 
   // DOM 要素参照
   private shellEl!: HTMLElement;
-  private btnBrightness!: HTMLButtonElement;
   private btnHalf!: HTMLButtonElement;
   private btnMode!: HTMLButtonElement;
   private btnReset!: HTMLButtonElement;
@@ -63,10 +67,19 @@ export class VisualBarTimerApp {
   private statusHint!: HTMLElement;
   private optColorBlack!: HTMLButtonElement;
   private optColorWhite!: HTMLButtonElement;
+  private optBarTop!: HTMLButtonElement;
+  private optBarBottom!: HTMLButtonElement;
+  private rangeBarThickness!: HTMLInputElement;
+  private valBarThickness!: HTMLElement;
+  private rangeBarOpacity!: HTMLInputElement;
+  private valBarOpacity!: HTMLElement;
+  private rangeTimerOpacity!: HTMLInputElement;
+  private valTimerOpacity!: HTMLElement;
   private chkOntop!: HTMLInputElement;
   private chkAutoHide!: HTMLInputElement;
   private chkOsNotify!: HTMLInputElement;
   private chkFlash!: HTMLInputElement;
+  private btnResetTimerPos!: HTMLButtonElement;
 
   private saveTimer: number | null = null;
   private resetHoldTimer: number | null = null;
@@ -117,6 +130,8 @@ export class VisualBarTimerApp {
     this.bindEvents();
     this.applyDesktopSettingsToDom();
     void applyAlwaysOnTop(this.desktop.alwaysOnTop);
+    void applyBarPosition(this.desktop.barPosition);
+    void applyBarThickness(this.desktop.barThickness);
     this.render();
 
     // 100ms間隔でティック更新（単調クロック差分計算のためドリフトなし・低CPU負荷）
@@ -169,10 +184,9 @@ export class VisualBarTimerApp {
     };
 
     switch (command) {
-      case 'start-stop': {
+      case 'start-stop':
         this.triggerStartStop();
         return;
-      }
       case 'reset':
         if (this.engine.pressReset()) {
           this.render();
@@ -197,6 +211,9 @@ export class VisualBarTimerApp {
       case 'toggle-always-on-top':
         this.toggleAlwaysOnTop();
         return;
+      case 'toggle-bar-position':
+        this.setBarPosition(this.desktop.barPosition === 'top' ? 'bottom' : 'top');
+        return;
       case 'toggle-body-color':
         this.setBodyColor(this.desktop.bodyColor === 'black' ? 'white' : 'black');
         return;
@@ -214,7 +231,6 @@ export class VisualBarTimerApp {
     };
 
     this.shellEl = q('app');
-    this.btnBrightness = q('btn-brightness');
     this.btnHalf = q('btn-half');
     this.btnMode = q('btn-mode');
     this.btnReset = q('btn-reset');
@@ -234,10 +250,19 @@ export class VisualBarTimerApp {
     this.statusHint = q('status-hint');
     this.optColorBlack = q('opt-color-black');
     this.optColorWhite = q('opt-color-white');
+    this.optBarTop = q('opt-bar-top');
+    this.optBarBottom = q('opt-bar-bottom');
+    this.rangeBarThickness = q('range-bar-thickness');
+    this.valBarThickness = q('val-bar-thickness');
+    this.rangeBarOpacity = q('range-bar-opacity');
+    this.valBarOpacity = q('val-bar-opacity');
+    this.rangeTimerOpacity = q('range-timer-opacity');
+    this.valTimerOpacity = q('val-timer-opacity');
     this.chkOntop = q('chk-ontop');
     this.chkAutoHide = q('chk-autohide');
     this.chkOsNotify = q('chk-os-notify');
     this.chkFlash = q('chk-flash');
+    this.btnResetTimerPos = q('btn-reset-timer-pos');
 
     this.barDisplay = new BarDisplay(q('bar-container'));
     this.digitDisplay = new TimerDigitDisplay(q('digits-container'), (unit) => {
@@ -253,7 +278,6 @@ export class VisualBarTimerApp {
       const el = document.getElementById(id);
       if (el) el.innerHTML = html;
     };
-    setHtml('icon-brightness', LCD_ICONS.brightness);
     setHtml('icon-work', LCD_ICONS.work);
     setHtml('icon-break', LCD_ICONS.break);
     setHtml('icon-half-svg', LCD_ICONS.halfNotify);
@@ -289,26 +313,32 @@ export class VisualBarTimerApp {
     this.schedulePersist();
   }
 
+  private setBarPosition(position: BarPosition): void {
+    this.desktop.barPosition = position;
+    void applyBarPosition(position);
+    this.applyDesktopSettingsToDom();
+    this.render();
+    this.schedulePersist();
+  }
+
   private triggerStartStop(): void {
     const wasRunning = this.engine.getSnapshot().isRunning;
     if (this.engine.pressStartStop()) {
       const next = this.engine.getSnapshot();
       this.render(next);
       this.schedulePersist();
-      if (!wasRunning && next.isRunning && !next.isAlarming && this.desktop.autoHideControlOnStart) {
+      if (
+        !wasRunning &&
+        next.isRunning &&
+        !next.isAlarming &&
+        this.desktop.autoHideControlOnStart
+      ) {
         this.hideControlPanel();
       }
     }
   }
 
   private bindEvents(): void {
-    // 明るさ変更（3段階）
-    this.btnBrightness.addEventListener('click', () => {
-      this.engine.pressBrightness();
-      this.render();
-      this.schedulePersist();
-    });
-
     // 計測半分通知 ON/OFF
     this.btnHalf.addEventListener('click', () => {
       this.engine.pressHalfNotify();
@@ -449,6 +479,33 @@ export class VisualBarTimerApp {
     // 設定項目
     this.optColorBlack.addEventListener('click', () => this.setBodyColor('black'));
     this.optColorWhite.addEventListener('click', () => this.setBodyColor('white'));
+    this.optBarTop.addEventListener('click', () => this.setBarPosition('top'));
+    this.optBarBottom.addEventListener('click', () => this.setBarPosition('bottom'));
+
+    this.rangeBarThickness.addEventListener('input', () => {
+      const px = Math.max(4, Math.min(32, Math.round(Number(this.rangeBarThickness.value))));
+      this.desktop.barThickness = px;
+      this.valBarThickness.textContent = `${px}px`;
+      void applyBarThickness(px);
+      this.render();
+      this.schedulePersist();
+    });
+
+    this.rangeBarOpacity.addEventListener('input', () => {
+      const pct = Number(this.rangeBarOpacity.value);
+      this.desktop.barOpacity = Math.max(0.15, Math.min(1, pct / 100));
+      this.valBarOpacity.textContent = `${Math.round(this.desktop.barOpacity * 100)}%`;
+      this.render();
+      this.schedulePersist();
+    });
+
+    this.rangeTimerOpacity.addEventListener('input', () => {
+      const pct = Number(this.rangeTimerOpacity.value);
+      this.desktop.timerOpacity = Math.max(0.15, Math.min(1, pct / 100));
+      this.valTimerOpacity.textContent = `${Math.round(this.desktop.timerOpacity * 100)}%`;
+      this.render();
+      this.schedulePersist();
+    });
 
     this.chkOntop.addEventListener('change', () => {
       this.desktop.alwaysOnTop = this.chkOntop.checked;
@@ -471,6 +528,11 @@ export class VisualBarTimerApp {
     this.chkFlash.addEventListener('change', () => {
       this.desktop.flashTaskbar = this.chkFlash.checked;
       this.schedulePersist();
+    });
+
+    this.btnResetTimerPos.addEventListener('click', () => {
+      void resetTimerWindowPosition();
+      this.options.onResetTimerPosition?.();
     });
 
     // クイックプリセット
@@ -570,13 +632,6 @@ export class VisualBarTimerApp {
           this.render();
           this.schedulePersist();
           break;
-        case 'b':
-        case 'B':
-          e.preventDefault();
-          this.engine.pressBrightness();
-          this.render();
-          this.schedulePersist();
-          break;
         case 'v':
         case 'V':
           e.preventDefault();
@@ -607,6 +662,21 @@ export class VisualBarTimerApp {
 
     this.optColorBlack.classList.toggle('is-selected', this.desktop.bodyColor === 'black');
     this.optColorWhite.classList.toggle('is-selected', this.desktop.bodyColor === 'white');
+    this.optBarTop.classList.toggle('is-selected', this.desktop.barPosition === 'top');
+    this.optBarBottom.classList.toggle('is-selected', this.desktop.barPosition === 'bottom');
+
+    const barPx = Math.round(this.desktop.barThickness);
+    this.rangeBarThickness.value = String(barPx);
+    this.valBarThickness.textContent = `${barPx}px`;
+
+    const barPct = Math.round(this.desktop.barOpacity * 100);
+    this.rangeBarOpacity.value = String(barPct);
+    this.valBarOpacity.textContent = `${barPct}%`;
+
+    const timerPct = Math.round(this.desktop.timerOpacity * 100);
+    this.rangeTimerOpacity.value = String(timerPct);
+    this.valTimerOpacity.textContent = `${timerPct}%`;
+
     this.chkOntop.checked = this.desktop.alwaysOnTop;
     this.chkAutoHide.checked = Boolean(this.desktop.autoHideControlOnStart);
     this.chkOsNotify.checked = this.desktop.osNotification;
@@ -617,9 +687,6 @@ export class VisualBarTimerApp {
     const snap = snapshot ?? this.engine.getSnapshot();
     const syncedAtEpochMs = Date.now();
     this.lastRendered = snap;
-
-    // 明るさ反映
-    this.shellEl.dataset.brightness = String(snap.brightness);
 
     // 設定画面内のなめらかプレビューバー
     this.barDisplay.sync(snap, syncedAtEpochMs);
@@ -685,7 +752,7 @@ export class VisualBarTimerApp {
       btn.title = `${sign}${unitLabel}`;
     });
 
-    // 上部バー＆右下オーバーレイへリアルタイム同期
+    // バー＆時間オーバーレイへリアルタイム同期
     const payload: OverlaySyncPayload = {
       snapshot: snap,
       desktop: { ...this.desktop },
