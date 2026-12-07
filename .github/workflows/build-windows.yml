@@ -23,16 +23,54 @@ jobs:
           node-version: 22
           cache: npm
 
-      - name: Install dependencies
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('src-tauri/Cargo.toml', 'src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install npm dependencies
         run: npm ci
 
-      - name: Typecheck and run unit tests
+      - name: Typecheck and run frontend & Rust unit tests
         run: |
           npm run typecheck
           npm test
+          cargo test --manifest-path src-tauri/Cargo.toml
 
-      - name: Build Windows installer & portable exe
-        run: npm run build:win
+      - name: Build Tauri Windows installer & portable exe
+        shell: pwsh
+        run: |
+          npm run build:tauri
+
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          $version = (Get-Content package.json | ConvertFrom-Json).version
+
+          # Copy standalone portable executable (single native .exe!)
+          $portableSrc = "src-tauri/target/release/visual-bar-timer-plus.exe"
+          if (-not (Test-Path $portableSrc)) {
+            throw "Portable executable not found at $portableSrc"
+          }
+          Copy-Item $portableSrc "release/Visual Bar Timer Plus-$version-Portable.exe" -Force
+
+          # Copy NSIS installer executable
+          $nsisFiles = @(Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*.exe" -ErrorAction SilentlyContinue)
+          if ($nsisFiles.Count -eq 0) {
+            throw "NSIS installer not found in src-tauri/target/release/bundle/nsis"
+          }
+          Copy-Item $nsisFiles[0].FullName "release/Visual Bar Timer Plus Setup $version.exe" -Force
+
+          Get-ChildItem release
 
       - name: Upload Windows build artifacts
         uses: actions/upload-artifact@v4
@@ -40,7 +78,6 @@ jobs:
           name: visual-bar-timer-plus-windows-x64
           path: |
             release/*.exe
-            release/*.blockmap
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -58,11 +95,11 @@ jobs:
           $notes = @"
           ## Visual Bar Timer Plus $tag
 
-          キングジム「ビジュアルバータイマー プラス (VBT20)」を再現した Windows 向けデスクトップタイマーです。
+          キングジム「ビジュアルバータイマー プラス (VBT20)」を再現した Windows 向けデスクトップタイマー（Tauri + Win32 ネイティブ描画版）です。
 
           ### 収録ファイル (Windows x64)
           - **Visual Bar Timer Plus Setup *.exe**: インストーラ版（スタートメニュー／デスクトップショートカット作成対応）
-          - **Visual Bar Timer Plus-*-Portable.exe**: インストール不要のポータブル版
+          - **Visual Bar Timer Plus-*-Portable.exe**: インストール不要の単体ポータブル版
 
           > **Note**: 未署名ビルドのため、初回起動時に Windows Defender SmartScreen が表示された場合は「詳細情報」→「実行」から起動してください。
           "@

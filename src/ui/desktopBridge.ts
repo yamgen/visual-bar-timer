@@ -1,45 +1,38 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { sanitizeBarDisplayId } from '../core/displayUtils';
 import { DEFAULT_PERSISTED_TIMER_STATE } from '../core/timerEngine';
 import {
   BarPosition,
+  BodyColor,
   DesktopSettings,
+  DialUnit,
   DisplayInfo,
   FullAppConfig,
   OverlaySyncPayload,
+  TimerSnapshot,
+  VolumeLevel,
 } from '../core/types';
 
-interface WindowVbtDesktopApi {
-  loadConfig: () => Promise<Partial<FullAppConfig> | null>;
-  saveConfig: (config: FullAppConfig) => Promise<void>;
-  setAlwaysOnTop: (value: boolean) => Promise<boolean>;
-  setBarPosition: (position: BarPosition) => Promise<BarPosition>;
-  setBarThickness: (thickness: number) => Promise<number>;
-  getDisplays: () => Promise<DisplayInfo[]>;
-  setBarDisplay: (displayId: number | null) => Promise<number | null>;
-  onDisplaysChanged: (callback: (displays: DisplayInfo[]) => void) => () => void;
-  startTimerDrag: () => void;
-  moveTimerDrag: () => void;
-  endTimerDrag: () => void;
-  resetTimerPosition: () => Promise<void>;
-  notify: (payload: { title: string; body: string }) => Promise<void>;
-  flashFrame: (flag: boolean) => Promise<void>;
-  minimizeToTray: () => Promise<void>;
-  closeApp: () => Promise<void>;
-  showContextMenu: () => Promise<void>;
-  onTrayCommand: (callback: (command: string) => void) => () => void;
-  broadcastState: (payload: OverlaySyncPayload) => void;
-  getLatestState: () => Promise<OverlaySyncPayload | null>;
-  onStateSync: (callback: (payload: OverlaySyncPayload) => void) => () => void;
-  sendOverlayAction: (action: string) => Promise<void>;
-  openControlWindow: () => Promise<void>;
-  hideControlWindow: () => Promise<void>;
-  onControlVisibilityChanged?: (callback: (visible: boolean) => void) => () => void;
+export interface InitialControlState {
+  snapshot: TimerSnapshot;
+  desktop: DesktopSettings;
+  displays: DisplayInfo[];
+  syncedAtEpochMs: number;
 }
 
-declare global {
-  interface Window {
-    vbtDesktop?: WindowVbtDesktopApi;
-  }
+export interface DesktopSettingsPatch {
+  bodyColor?: BodyColor;
+  alwaysOnTop?: boolean;
+  autoHideControlOnStart?: boolean;
+  barPosition?: BarPosition;
+  barDisplayId?: number | null;
+  barThickness?: number;
+  barOpacity?: number;
+  timerOpacity?: number;
+  osNotification?: boolean;
+  flashTaskbar?: boolean;
 }
 
 const LOCAL_STORAGE_KEY = 'vbt20-desktop-config-v1';
@@ -74,7 +67,7 @@ function sanitizeBarThickness(val: unknown): number {
   return Math.max(4, Math.min(32, Math.round(val)));
 }
 
-function sanitizeDisplayList(raw: unknown): DisplayInfo[] {
+export function sanitizeDisplayList(raw: unknown): DisplayInfo[] {
   if (!Array.isArray(raw)) return [];
   const result: DisplayInfo[] = [];
   for (const item of raw) {
@@ -95,26 +88,148 @@ function sanitizeDisplayList(raw: unknown): DisplayInfo[] {
   return result;
 }
 
-export function isElectronEnv(): boolean {
-  return typeof window !== 'undefined' && typeof window.vbtDesktop !== 'undefined';
+export function isTauriEnv(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
+
+// Legacy alias kept for overlayViews.ts preview compatibility
+export function isElectronEnv(): boolean {
+  return isTauriEnv();
+}
+
+// ============================================================================
+// Tauri v2 Backend Commands (Rust TimerEngine + Native Win32 Overlays)
+// ============================================================================
+
+export async function tauriGetInitialState(): Promise<InitialControlState> {
+  const res = await invoke<InitialControlState>('get_initial_state');
+  return {
+    ...res,
+    displays: sanitizeDisplayList(res.displays),
+  };
+}
+
+export function tauriPressStartStop(): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_press_start_stop');
+}
+
+export function tauriPressReset(): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_press_reset');
+}
+
+export function tauriPressAllReset(): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_press_all_reset');
+}
+
+export function tauriPressMode(): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_press_mode');
+}
+
+export function tauriPressHalfNotify(): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_press_half_notify');
+}
+
+export function tauriSetVolume(volume: VolumeLevel): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_set_volume', { volume });
+}
+
+export function tauriCycleVolume(): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_cycle_volume');
+}
+
+export function tauriSetDialUnit(unit: DialUnit): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_set_dial_unit', { unit });
+}
+
+export function tauriPressDialPush(): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_press_dial_push');
+}
+
+export function tauriAdjustDelta(delta: number): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_adjust_delta', { delta });
+}
+
+export function tauriHandleCommand(command: string): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_handle_command', { command });
+}
+
+export function tauriUpdateDesktopSettings(
+  patch: DesktopSettingsPatch,
+): Promise<OverlaySyncPayload> {
+  return invoke<OverlaySyncPayload>('cmd_update_desktop_settings', { patch });
+}
+
+export function tauriResetTimerPosition(): Promise<void> {
+  return invoke<void>('cmd_reset_timer_position');
+}
+
+export function tauriHideControlWindow(): Promise<void> {
+  return invoke<void>('cmd_hide_control_window');
+}
+
+export function tauriCloseApp(): Promise<void> {
+  return invoke<void>('cmd_close_app');
+}
+
+export function tauriShowContextMenu(): Promise<void> {
+  return invoke<void>('cmd_show_context_menu');
+}
+
+export function tauriStartControlDrag(): Promise<void> {
+  return getCurrentWindow().startDragging();
+}
+
+export function tauriSubscribeStateSync(
+  handler: (payload: OverlaySyncPayload) => void,
+): () => void {
+  let unlisten: (() => void) | null = null;
+  let disposed = false;
+  void listen<OverlaySyncPayload>('vbt:state-sync', (event) => {
+    handler(event.payload);
+  }).then((fn) => {
+    if (disposed) {
+      fn();
+    } else {
+      unlisten = fn;
+    }
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+export function tauriSubscribeDisplaysChanged(
+  handler: (displays: DisplayInfo[]) => void,
+): () => void {
+  let unlisten: (() => void) | null = null;
+  let disposed = false;
+  void listen<unknown>('vbt:displays-changed', (event) => {
+    handler(sanitizeDisplayList(event.payload));
+  }).then((fn) => {
+    if (disposed) {
+      fn();
+    } else {
+      unlisten = fn;
+    }
+  });
+  return () => {
+    disposed = true;
+    unlisten?.();
+  };
+}
+
+// ============================================================================
+// Browser Preview Fallbacks (used only when running outside Tauri via `npm run dev:vite`)
+// ============================================================================
 
 export async function loadFullConfig(): Promise<FullAppConfig> {
   let raw: Partial<FullAppConfig> | null = null;
-
-  if (window.vbtDesktop) {
-    try {
-      raw = await window.vbtDesktop.loadConfig();
-    } catch {
-      raw = null;
-    }
-  } else {
-    try {
-      const str = window.localStorage.getItem(LOCAL_STORAGE_KEY);
-      if (str) raw = JSON.parse(str) as Partial<FullAppConfig>;
-    } catch {
-      raw = null;
-    }
+  try {
+    const str = window.localStorage.getItem(LOCAL_STORAGE_KEY);
+    if (str) raw = JSON.parse(str) as Partial<FullAppConfig>;
+  } catch {
+    raw = null;
   }
 
   const rawDesktop = raw?.desktop;
@@ -139,47 +254,14 @@ export async function loadFullConfig(): Promise<FullAppConfig> {
 }
 
 export async function saveFullConfig(config: FullAppConfig): Promise<void> {
-  if (window.vbtDesktop) {
-    try {
-      await window.vbtDesktop.saveConfig(config);
-    } catch {
-      // ignore
-    }
-  } else {
-    try {
-      window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(config));
-    } catch {
-      // ignore
-    }
-  }
-}
-
-export async function applyAlwaysOnTop(value: boolean): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.setAlwaysOnTop(value);
-  }
-}
-
-export async function applyBarPosition(position: BarPosition): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.setBarPosition(position);
-  }
-}
-
-export async function applyBarThickness(thickness: number): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.setBarThickness(thickness);
+  try {
+    window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(config));
+  } catch {
+    // ignore
   }
 }
 
 export async function getAvailableDisplays(): Promise<DisplayInfo[]> {
-  if (window.vbtDesktop) {
-    try {
-      return sanitizeDisplayList(await window.vbtDesktop.getDisplays());
-    } catch {
-      return [];
-    }
-  }
   if (typeof window !== 'undefined' && window.screen) {
     return [
       {
@@ -196,131 +278,12 @@ export async function getAvailableDisplays(): Promise<DisplayInfo[]> {
   return [];
 }
 
-export async function applyBarDisplay(displayId: number | null): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.setBarDisplay(displayId);
-  }
-}
-
-export function subscribeDisplaysChanged(handler: (displays: DisplayInfo[]) => void): () => void {
-  if (window.vbtDesktop) {
-    return window.vbtDesktop.onDisplaysChanged((raw) => {
-      handler(sanitizeDisplayList(raw));
-    });
-  }
-  return () => {};
-}
-
-export function startTimerWindowDrag(): void {
-  if (window.vbtDesktop) {
-    window.vbtDesktop.startTimerDrag();
-  }
-}
-
-export function moveTimerWindowDrag(): void {
-  if (window.vbtDesktop) {
-    window.vbtDesktop.moveTimerDrag();
-  }
-}
-
-export function endTimerWindowDrag(): void {
-  if (window.vbtDesktop) {
-    window.vbtDesktop.endTimerDrag();
-  }
-}
-
-export async function resetTimerWindowPosition(): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.resetTimerPosition();
-  }
-}
+export function startTimerWindowDrag(): void {}
+export function moveTimerWindowDrag(): void {}
+export function endTimerWindowDrag(): void {}
 
 export async function sendDesktopNotification(title: string, body: string): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.notify({ title, body });
-  } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
     new Notification(title, { body, silent: true });
   }
-}
-
-export async function setTaskbarFlash(flag: boolean): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.flashFrame(flag);
-  }
-}
-
-export async function minimizeToTray(): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.minimizeToTray();
-  }
-}
-
-export async function openControlWindow(): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.openControlWindow();
-  }
-}
-
-export async function hideControlWindow(): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.hideControlWindow();
-  }
-}
-
-export async function closeApplication(): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.closeApp();
-  }
-}
-
-export async function showNativeContextMenu(): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.showContextMenu();
-  }
-}
-
-export function subscribeTrayCommands(handler: (command: string) => void): () => void {
-  if (window.vbtDesktop) {
-    return window.vbtDesktop.onTrayCommand(handler);
-  }
-  return () => {};
-}
-
-export function broadcastOverlayState(payload: OverlaySyncPayload): void {
-  if (window.vbtDesktop) {
-    window.vbtDesktop.broadcastState(payload);
-  }
-}
-
-export async function getLatestOverlayState(): Promise<OverlaySyncPayload | null> {
-  if (window.vbtDesktop) {
-    try {
-      return await window.vbtDesktop.getLatestState();
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-export function subscribeOverlayState(
-  handler: (payload: OverlaySyncPayload) => void,
-): () => void {
-  if (window.vbtDesktop) {
-    return window.vbtDesktop.onStateSync(handler);
-  }
-  return () => {};
-}
-
-export async function sendOverlayAction(action: string): Promise<void> {
-  if (window.vbtDesktop) {
-    await window.vbtDesktop.sendOverlayAction(action);
-  }
-}
-
-export function subscribeControlVisibility(handler: (visible: boolean) => void): () => void {
-  if (window.vbtDesktop?.onControlVisibilityChanged) {
-    return window.vbtDesktop.onControlVisibilityChanged(handler);
-  }
-  return () => {};
 }

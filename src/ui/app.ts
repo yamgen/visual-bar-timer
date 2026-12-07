@@ -16,25 +16,32 @@ import {
 } from '../core/types';
 import { BarDisplay } from './barDisplay';
 import {
-  applyAlwaysOnTop,
-  applyBarDisplay,
-  applyBarPosition,
-  applyBarThickness,
-  broadcastOverlayState,
-  closeApplication,
+  DesktopSettingsPatch,
   getAvailableDisplays,
-  hideControlWindow,
-  isElectronEnv,
+  isTauriEnv,
   loadFullConfig,
-  openControlWindow,
-  resetTimerWindowPosition,
   saveFullConfig,
   sendDesktopNotification,
-  setTaskbarFlash,
-  showNativeContextMenu,
-  subscribeControlVisibility,
-  subscribeDisplaysChanged,
-  subscribeTrayCommands,
+  tauriAdjustDelta,
+  tauriCloseApp,
+  tauriCycleVolume,
+  tauriGetInitialState,
+  tauriHandleCommand,
+  tauriHideControlWindow,
+  tauriPressAllReset,
+  tauriPressDialPush,
+  tauriPressHalfNotify,
+  tauriPressMode,
+  tauriPressReset,
+  tauriPressStartStop,
+  tauriResetTimerPosition,
+  tauriSetDialUnit,
+  tauriSetVolume,
+  tauriShowContextMenu,
+  tauriStartControlDrag,
+  tauriSubscribeDisplaysChanged,
+  tauriSubscribeStateSync,
+  tauriUpdateDesktopSettings,
 } from './desktopBridge';
 import { LCD_ICONS } from './icons';
 import { RepeatCountDisplay, TimerDigitDisplay } from './sevenSegment';
@@ -49,10 +56,14 @@ export interface VisualBarTimerAppOptions {
 
 export class VisualBarTimerApp {
   private readonly options: VisualBarTimerAppOptions;
-  private engine!: TimerEngine;
+  private readonly tauriMode = isTauriEnv();
+
+  // Local engine & sound used ONLY in browser preview mode (in Tauri, Rust owns both!)
+  private engine: TimerEngine | null = null;
+  private readonly sound = new SoundEngine();
+
   private desktop!: DesktopSettings;
   private availableDisplays: DisplayInfo[] = [];
-  private readonly sound = new SoundEngine();
 
   private barDisplay!: BarDisplay;
   private digitDisplay!: TimerDigitDisplay;
@@ -60,6 +71,7 @@ export class VisualBarTimerApp {
 
   // DOM 要素参照
   private shellEl!: HTMLElement;
+  private windowHeaderEl!: HTMLElement;
   private btnHalf!: HTMLButtonElement;
   private btnMode!: HTMLButtonElement;
   private btnReset!: HTMLButtonElement;
@@ -110,13 +122,32 @@ export class VisualBarTimerApp {
     this.bindDom();
     this.mountStaticIcons();
 
+    if (this.tauriMode) {
+      const initial = await tauriGetInitialState();
+      this.desktop = initial.desktop;
+      this.availableDisplays = initial.displays;
+      this.bindEvents();
+      this.applyDesktopSettingsToDom();
+      this.renderSnapshot(initial.snapshot, initial.syncedAtEpochMs);
+
+      tauriSubscribeStateSync((payload) => {
+        this.applyBackendPayload(payload);
+      });
+      tauriSubscribeDisplaysChanged((displays) => {
+        this.availableDisplays = displays;
+        this.renderDisplaySelectOptions();
+      });
+      return;
+    }
+
+    // Browser preview mode
     const [loaded, displays] = await Promise.all([loadFullConfig(), getAvailableDisplays()]);
     this.desktop = loaded.desktop;
     this.availableDisplays = displays;
     this.engine = new TimerEngine(loaded.timer);
 
     this.engine.subscribe((event) => {
-      const snap = this.engine.getSnapshot();
+      const snap = this.engine!.getSnapshot();
       switch (event.type) {
         case 'button-beep':
           this.sound.playButtonBeep(snap.volume);
@@ -132,31 +163,51 @@ export class VisualBarTimerApp {
           if (this.desktop.osNotification) {
             void sendDesktopNotification(event.title, event.body);
           }
-          if (this.desktop.flashTaskbar && event.kind === 'complete') {
-            void setTaskbarFlash(true);
-          }
           break;
         case 'alarm-stop':
           this.sound.stopAlarm();
-          void setTaskbarFlash(false);
           break;
       }
     });
 
     this.bindEvents();
     this.applyDesktopSettingsToDom();
-    void applyAlwaysOnTop(this.desktop.alwaysOnTop);
-    void applyBarPosition(this.desktop.barPosition);
-    void applyBarDisplay(this.desktop.barDisplayId);
-    void applyBarThickness(this.desktop.barThickness);
-    this.render();
+    this.renderPreview();
   }
 
-  private syncTickLoop(shouldRun: boolean): void {
+  private applyBackendPayload(payload: OverlaySyncPayload): void {
+    this.desktop = payload.desktop;
+    this.applyDesktopSettingsToDom();
+    this.renderSnapshot(payload.snapshot, payload.syncedAtEpochMs);
+  }
+
+  private runTauriAction(promise: Promise<OverlaySyncPayload>): void {
+    void promise
+      .then((payload) => {
+        this.applyBackendPayload(payload);
+      })
+      .catch(() => {
+        // ignore if control window is being destroyed
+      });
+  }
+
+  private updateDesktopSettings(patch: DesktopSettingsPatch): void {
+    Object.assign(this.desktop, patch);
+    this.applyDesktopSettingsToDom();
+    if (this.tauriMode) {
+      this.runTauriAction(tauriUpdateDesktopSettings(patch));
+    } else {
+      this.renderPreview();
+      this.schedulePersist();
+    }
+  }
+
+  private syncPreviewTickLoop(shouldRun: boolean): void {
+    if (this.tauriMode) return;
     if (shouldRun) {
       if (this.tickTimer !== null) return;
-      // 計測中・アラーム中のみ 100ms 間隔でティック更新（停止・待機中は完全停止して省CPU化）
       this.tickTimer = window.setInterval(() => {
+        if (!this.engine) return;
         this.engine.tick();
         const next = this.engine.getSnapshot();
         const prev = this.lastRendered;
@@ -172,7 +223,7 @@ export class VisualBarTimerApp {
           prev.isRunning !== next.isRunning ||
           prev.isAlarming !== next.isAlarming
         ) {
-          this.render(next);
+          this.renderPreview(next);
         }
       }, TICK_INTERVAL_MS);
     } else if (this.tickTimer !== null) {
@@ -181,40 +232,38 @@ export class VisualBarTimerApp {
     }
   }
 
-  private setControlVisible(visible: boolean): void {
-    if (this.isControlVisible === visible) return;
-    this.isControlVisible = visible;
-    this.barDisplay.setPaused(!visible);
-    if (visible) {
-      this.render(undefined, { skipBroadcast: true });
-    }
-  }
-
   public showControlPanel(): void {
-    if (isElectronEnv()) {
-      void openControlWindow();
-    } else {
+    if (!this.tauriMode) {
       this.shellEl.classList.remove('is-panel-hidden');
-      this.setControlVisible(true);
+      this.isControlVisible = true;
+      this.barDisplay.setPaused(false);
+      this.renderPreview();
     }
   }
 
   public hideControlPanel(): void {
-    if (isElectronEnv()) {
-      void hideControlWindow();
+    if (this.tauriMode) {
+      void tauriHideControlWindow();
     } else {
       this.shellEl.classList.add('is-panel-hidden');
-      this.setControlVisible(false);
+      this.isControlVisible = false;
+      this.barDisplay.setPaused(true);
     }
   }
 
   public handleCommand(command: string): void {
+    if (this.tauriMode) {
+      this.runTauriAction(tauriHandleCommand(command));
+      return;
+    }
+    if (!this.engine) return;
+
     const applyNormalPreset = (minutes: number) => {
-      if (this.engine.getSnapshot().mode !== 'normal') {
-        this.engine.pressMode();
+      if (this.engine!.getSnapshot().mode !== 'normal') {
+        this.engine!.pressMode();
       }
-      if (this.engine.setNormalTimeDirectly(minutes * 60)) {
-        this.render();
+      if (this.engine!.setNormalTimeDirectly(minutes * 60)) {
+        this.renderPreview();
         this.schedulePersist();
       }
     };
@@ -225,13 +274,13 @@ export class VisualBarTimerApp {
         return;
       case 'reset':
         if (this.engine.pressReset()) {
-          this.render();
+          this.renderPreview();
           this.schedulePersist();
         }
         return;
       case 'preset-pomodoro':
         if (this.engine.applyRepeatPreset(25 * 60, 5 * 60, 4)) {
-          this.render();
+          this.renderPreview();
           this.schedulePersist();
         }
         return;
@@ -272,6 +321,7 @@ export class VisualBarTimerApp {
     };
 
     this.shellEl = q('app');
+    this.windowHeaderEl = q('window-header');
     this.btnHalf = q('btn-half');
     this.btnMode = q('btn-mode');
     this.btnReset = q('btn-reset');
@@ -308,8 +358,10 @@ export class VisualBarTimerApp {
 
     this.barDisplay = new BarDisplay(q('bar-container'));
     this.digitDisplay = new TimerDigitDisplay(q('digits-container'), (unit) => {
-      if (this.engine.setDialUnit(unit)) {
-        this.render();
+      if (this.tauriMode) {
+        this.runTauriAction(tauriSetDialUnit(unit));
+      } else if (this.engine?.setDialUnit(unit)) {
+        this.renderPreview();
       }
     });
     this.repeatCountDisplay = new RepeatCountDisplay(q('repeat-count-container'));
@@ -330,10 +382,12 @@ export class VisualBarTimerApp {
   }
 
   private schedulePersist(): void {
+    if (this.tauriMode || !this.engine) return;
     if (this.saveTimer !== null) {
       window.clearTimeout(this.saveTimer);
     }
     this.saveTimer = window.setTimeout(() => {
+      if (!this.engine) return;
       void saveFullConfig({
         timer: this.engine.getPersistedState(),
         desktop: this.desktop,
@@ -342,33 +396,24 @@ export class VisualBarTimerApp {
   }
 
   private adjustWithFeedback(delta: number): void {
-    if (this.engine.adjustByDelta(delta)) {
-      this.render();
+    if (this.tauriMode) {
+      this.runTauriAction(tauriAdjustDelta(delta));
+    } else if (this.engine?.adjustByDelta(delta)) {
+      this.renderPreview();
       this.schedulePersist();
     }
   }
 
   private setBodyColor(color: BodyColor): void {
-    this.desktop.bodyColor = color;
-    this.applyDesktopSettingsToDom();
-    this.render();
-    this.schedulePersist();
+    this.updateDesktopSettings({ bodyColor: color });
   }
 
   private setBarPosition(position: BarPosition): void {
-    this.desktop.barPosition = position;
-    void applyBarPosition(position);
-    this.applyDesktopSettingsToDom();
-    this.render();
-    this.schedulePersist();
+    this.updateDesktopSettings({ barPosition: position });
   }
 
   private setBarDisplay(displayId: number | null): void {
-    this.desktop.barDisplayId = displayId;
-    void applyBarDisplay(displayId);
-    this.renderDisplaySelectOptions();
-    this.render();
-    this.schedulePersist();
+    this.updateDesktopSettings({ barDisplayId: displayId });
   }
 
   private renderDisplaySelectOptions(): void {
@@ -397,10 +442,15 @@ export class VisualBarTimerApp {
   }
 
   private triggerStartStop(): void {
+    if (this.tauriMode) {
+      this.runTauriAction(tauriPressStartStop());
+      return;
+    }
+    if (!this.engine) return;
     const wasRunning = this.engine.getSnapshot().isRunning;
     if (this.engine.pressStartStop()) {
       const next = this.engine.getSnapshot();
-      this.render(next);
+      this.renderPreview(next);
       this.schedulePersist();
       if (
         !wasRunning &&
@@ -414,17 +464,32 @@ export class VisualBarTimerApp {
   }
 
   private bindEvents(): void {
+    // Tauri frameless window dragging on title header
+    if (this.tauriMode) {
+      this.windowHeaderEl.addEventListener('mousedown', (e) => {
+        if (e.button !== 0) return;
+        if ((e.target as HTMLElement)?.closest('button')) return;
+        void tauriStartControlDrag();
+      });
+    }
+
     // 計測半分通知 ON/OFF
     this.btnHalf.addEventListener('click', () => {
-      this.engine.pressHalfNotify();
-      this.render();
-      this.schedulePersist();
+      if (this.tauriMode) {
+        this.runTauriAction(tauriPressHalfNotify());
+      } else if (this.engine) {
+        this.engine.pressHalfNotify();
+        this.renderPreview();
+        this.schedulePersist();
+      }
     });
 
     // モード切替
     this.btnMode.addEventListener('click', () => {
-      if (this.engine.pressMode()) {
-        this.render();
+      if (this.tauriMode) {
+        this.runTauriAction(tauriPressMode());
+      } else if (this.engine?.pressMode()) {
+        this.renderPreview();
         this.schedulePersist();
       }
     });
@@ -464,8 +529,10 @@ export class VisualBarTimerApp {
       this.resetHoldTimer = window.setTimeout(() => {
         this.resetTriggeredAll = true;
         cancelHold();
-        if (this.engine.pressAllReset()) {
-          this.render();
+        if (this.tauriMode) {
+          this.runTauriAction(tauriPressAllReset());
+        } else if (this.engine?.pressAllReset()) {
+          this.renderPreview();
           this.schedulePersist();
         }
       }, ALL_RESET_HOLD_MS);
@@ -475,8 +542,10 @@ export class VisualBarTimerApp {
       const wasHolding = this.resetHoldTimer !== null;
       cancelHold();
       if (wasHolding && !this.resetTriggeredAll) {
-        if (this.engine.pressReset()) {
-          this.render();
+        if (this.tauriMode) {
+          this.runTauriAction(tauriPressReset());
+        } else if (this.engine?.pressReset()) {
+          this.renderPreview();
           this.schedulePersist();
         }
       }
@@ -489,9 +558,13 @@ export class VisualBarTimerApp {
     this.volButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
         const vol = btn.dataset.vol as VolumeLevel;
-        this.engine.setVolume(vol);
-        this.render();
-        this.schedulePersist();
+        if (this.tauriMode) {
+          this.runTauriAction(tauriSetVolume(vol));
+        } else if (this.engine) {
+          this.engine.setVolume(vol);
+          this.renderPreview();
+          this.schedulePersist();
+        }
       });
     });
 
@@ -549,7 +622,11 @@ export class VisualBarTimerApp {
     // ウィンドウ操作ボタン
     this.btnPin.addEventListener('click', () => this.toggleAlwaysOnTop());
     this.btnHide.addEventListener('click', () => this.hideControlPanel());
-    this.btnClose.addEventListener('click', () => void closeApplication());
+    this.btnClose.addEventListener('click', () => {
+      if (this.tauriMode) {
+        void tauriCloseApp();
+      }
+    });
 
     // 設定項目
     this.optColorBlack.addEventListener('click', () => this.setBodyColor('black'));
@@ -563,54 +640,41 @@ export class VisualBarTimerApp {
 
     this.rangeBarThickness.addEventListener('input', () => {
       const px = Math.max(4, Math.min(32, Math.round(Number(this.rangeBarThickness.value))));
-      this.desktop.barThickness = px;
-      this.valBarThickness.textContent = `${px}px`;
-      void applyBarThickness(px);
-      this.render();
-      this.schedulePersist();
+      this.updateDesktopSettings({ barThickness: px });
     });
 
     this.rangeBarOpacity.addEventListener('input', () => {
       const pct = Number(this.rangeBarOpacity.value);
-      this.desktop.barOpacity = Math.max(0.15, Math.min(1, pct / 100));
-      this.valBarOpacity.textContent = `${Math.round(this.desktop.barOpacity * 100)}%`;
-      this.render();
-      this.schedulePersist();
+      const opacity = Math.max(0.15, Math.min(1, pct / 100));
+      this.updateDesktopSettings({ barOpacity: opacity });
     });
 
     this.rangeTimerOpacity.addEventListener('input', () => {
       const pct = Number(this.rangeTimerOpacity.value);
-      this.desktop.timerOpacity = Math.max(0.15, Math.min(1, pct / 100));
-      this.valTimerOpacity.textContent = `${Math.round(this.desktop.timerOpacity * 100)}%`;
-      this.render();
-      this.schedulePersist();
+      const opacity = Math.max(0.15, Math.min(1, pct / 100));
+      this.updateDesktopSettings({ timerOpacity: opacity });
     });
 
     this.chkOntop.addEventListener('change', () => {
-      this.desktop.alwaysOnTop = this.chkOntop.checked;
-      void applyAlwaysOnTop(this.desktop.alwaysOnTop);
-      this.applyDesktopSettingsToDom();
-      this.render();
-      this.schedulePersist();
+      this.updateDesktopSettings({ alwaysOnTop: this.chkOntop.checked });
     });
 
     this.chkAutoHide.addEventListener('change', () => {
-      this.desktop.autoHideControlOnStart = this.chkAutoHide.checked;
-      this.schedulePersist();
+      this.updateDesktopSettings({ autoHideControlOnStart: this.chkAutoHide.checked });
     });
 
     this.chkOsNotify.addEventListener('change', () => {
-      this.desktop.osNotification = this.chkOsNotify.checked;
-      this.schedulePersist();
+      this.updateDesktopSettings({ osNotification: this.chkOsNotify.checked });
     });
 
     this.chkFlash.addEventListener('change', () => {
-      this.desktop.flashTaskbar = this.chkFlash.checked;
-      this.schedulePersist();
+      this.updateDesktopSettings({ flashTaskbar: this.chkFlash.checked });
     });
 
     this.btnResetTimerPos.addEventListener('click', () => {
-      void resetTimerWindowPosition();
+      if (this.tauriMode) {
+        void tauriResetTimerPosition();
+      }
       this.options.onResetTimerPosition?.();
     });
 
@@ -631,27 +695,8 @@ export class VisualBarTimerApp {
     // 右クリックでネイティブコンテキストメニューを表示
     this.shellEl.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      void showNativeContextMenu();
-    });
-
-    // システムトレイ・オーバーレイ・ネイティブメニューからのコマンド受信
-    subscribeTrayCommands((command) => {
-      this.handleCommand(command);
-    });
-
-    // モニター接続・切断・解像度変更時にディスプレイ一覧を自動更新
-    subscribeDisplaysChanged((displays) => {
-      this.availableDisplays = displays;
-      this.renderDisplaySelectOptions();
-    });
-
-    // 設定ウィンドウの表示/非表示に連動して非表示中のDOM・バー描画を停止
-    subscribeControlVisibility((visible) => {
-      this.setControlVisible(visible);
-    });
-    document.addEventListener('visibilitychange', () => {
-      if (!isElectronEnv()) {
-        this.setControlVisible(!document.hidden && !this.shellEl.classList.contains('is-panel-hidden'));
+      if (this.tauriMode) {
+        void tauriShowContextMenu();
       }
     });
 
@@ -687,56 +732,76 @@ export class VisualBarTimerApp {
           break;
         case 'ArrowLeft':
           e.preventDefault();
-          if (this.engine.setDialUnit('minutes')) {
-            this.render();
+          if (this.tauriMode) {
+            this.runTauriAction(tauriSetDialUnit('minutes'));
+          } else if (this.engine?.setDialUnit('minutes')) {
+            this.renderPreview();
           }
           break;
         case 'ArrowRight':
           e.preventDefault();
-          if (this.engine.setDialUnit('seconds')) {
-            this.render();
+          if (this.tauriMode) {
+            this.runTauriAction(tauriSetDialUnit('seconds'));
+          } else if (this.engine?.setDialUnit('seconds')) {
+            this.renderPreview();
           }
           break;
         case 'Tab':
           e.preventDefault();
-          if (this.engine.pressDialPush()) {
-            this.render();
+          if (this.tauriMode) {
+            this.runTauriAction(tauriPressDialPush());
+          } else if (this.engine?.pressDialPush()) {
+            this.renderPreview();
           }
           break;
         case 'r':
         case 'R':
           e.preventDefault();
           if (e.shiftKey) {
-            if (this.engine.pressAllReset()) {
-              this.render();
+            if (this.tauriMode) {
+              this.runTauriAction(tauriPressAllReset());
+            } else if (this.engine?.pressAllReset()) {
+              this.renderPreview();
               this.schedulePersist();
             }
-          } else if (this.engine.pressReset()) {
-            this.render();
+          } else if (this.tauriMode) {
+            this.runTauriAction(tauriPressReset());
+          } else if (this.engine?.pressReset()) {
+            this.renderPreview();
             this.schedulePersist();
           }
           break;
         case 'm':
         case 'M':
           e.preventDefault();
-          if (this.engine.pressMode()) {
-            this.render();
+          if (this.tauriMode) {
+            this.runTauriAction(tauriPressMode());
+          } else if (this.engine?.pressMode()) {
+            this.renderPreview();
             this.schedulePersist();
           }
           break;
         case 'h':
         case 'H':
           e.preventDefault();
-          this.engine.pressHalfNotify();
-          this.render();
-          this.schedulePersist();
+          if (this.tauriMode) {
+            this.runTauriAction(tauriPressHalfNotify());
+          } else if (this.engine) {
+            this.engine.pressHalfNotify();
+            this.renderPreview();
+            this.schedulePersist();
+          }
           break;
         case 'v':
         case 'V':
           e.preventDefault();
-          this.engine.cycleVolume();
-          this.render();
-          this.schedulePersist();
+          if (this.tauriMode) {
+            this.runTauriAction(tauriCycleVolume());
+          } else if (this.engine) {
+            this.engine.cycleVolume();
+            this.renderPreview();
+            this.schedulePersist();
+          }
           break;
         case 't':
         case 'T':
@@ -748,11 +813,7 @@ export class VisualBarTimerApp {
   }
 
   private toggleAlwaysOnTop(): void {
-    this.desktop.alwaysOnTop = !this.desktop.alwaysOnTop;
-    void applyAlwaysOnTop(this.desktop.alwaysOnTop);
-    this.applyDesktopSettingsToDom();
-    this.render();
-    this.schedulePersist();
+    this.updateDesktopSettings({ alwaysOnTop: !this.desktop.alwaysOnTop });
   }
 
   private applyDesktopSettingsToDom(): void {
@@ -783,94 +844,91 @@ export class VisualBarTimerApp {
     this.chkFlash.checked = this.desktop.flashTaskbar;
   }
 
-  private render(
-    snapshot?: TimerSnapshot,
-    options: { skipBroadcast?: boolean } = {},
-  ): void {
+  private renderPreview(snapshot?: TimerSnapshot): void {
+    if (!this.engine) return;
     const snap = snapshot ?? this.engine.getSnapshot();
     const syncedAtEpochMs = Date.now();
+    this.syncPreviewTickLoop(snap.isRunning);
+    this.renderSnapshot(snap, syncedAtEpochMs);
+
+    const payload: OverlaySyncPayload = {
+      snapshot: snap,
+      desktop: { ...this.desktop },
+      syncedAtEpochMs,
+    };
+    this.options.onStateSync?.(payload);
+  }
+
+  private renderSnapshot(snap: TimerSnapshot, syncedAtEpochMs: number): void {
     this.lastRendered = snap;
-    this.syncTickLoop(snap.isRunning);
 
-    // 設定画面が非表示の間は設定画面側の DOM 更新・プレビューバー描画をスキップする
-    if (this.isControlVisible) {
-      // 設定画面内のプレビューバー
+    if (!this.isControlVisible) {
       this.barDisplay.sync(snap, syncedAtEpochMs);
-
-      // 5桁タイマー液晶＆リピート数
-      this.digitDisplay.update(
-        snap.displayMinutes,
-        snap.displaySeconds,
-        snap.activeDialUnit,
-        snap.blinkTime,
-      );
-      this.repeatCountDisplay.update(snap.displayRepeatCount, snap.blinkRepeatCount);
-
-      // 作業・休憩アイコン
-      this.badgeWork.classList.toggle('is-on', snap.repeatIcon === 'work');
-      this.badgeBreak.classList.toggle('is-on', snap.repeatIcon === 'break');
-
-      // 状態アイコン（計測半分通知・消音）
-      this.lcdIconHalf.classList.toggle('is-on', snap.showHalfNotifyIcon);
-      this.lcdIconMute.classList.toggle('is-on', snap.showMuteIcon);
-
-      // モード表示・ステータスヒント
-      this.modeIndicator.textContent = snap.mode === 'normal' ? '通常計測' : 'リピート計測';
-      this.statusHint.textContent = snap.statusLabel;
-
-      // ボタン状態更新
-      this.btnHalf.classList.toggle('is-active', snap.halfNotifyEnabled);
-      this.btnMode.disabled = !snap.canSwitchMode;
-
-      // スタート/ストップ/決定ボタンの文言と色
-      let primaryLabel = 'スタート';
-      if (snap.isAlarming) {
-        primaryLabel = '停止';
-      } else if (
-        snap.state === 'repeat-set-work' ||
-        snap.state === 'repeat-set-break' ||
-        snap.state === 'repeat-set-count'
-      ) {
-        primaryLabel = '決定';
-      } else if (snap.isRunning) {
-        primaryLabel = 'ストップ';
-      }
-      this.labelStartStop.textContent = primaryLabel;
-      this.btnStartStop.classList.toggle('is-running', snap.isRunning && !snap.isAlarming);
-      this.btnStartStop.classList.toggle('is-alarming', snap.isAlarming);
-
-      // 音量スイッチ選択状態
-      this.volButtons.forEach((btn) => {
-        btn.classList.toggle('is-selected', btn.dataset.vol === snap.volume);
-      });
-
-      // 右側面 4ボタン (+10 / -10 / +1 / -1) の有効・無効とツールチップ更新
-      const unitLabel =
-        snap.state === 'repeat-set-count'
-          ? '回'
-          : snap.activeDialUnit === 'seconds'
-            ? '秒'
-            : '分';
-      this.stepButtons.forEach((btn) => {
-        btn.disabled = !snap.canAdjust;
-        const d = Number(btn.dataset.delta ?? '0');
-        const sign = d > 0 ? `+${d}` : String(d);
-        btn.title = `${sign}${unitLabel}`;
-      });
-    } else {
-      // 最新スナップショットだけ保持しておき、再表示時に即座に反映できるようにする
-      this.barDisplay.sync(snap, syncedAtEpochMs);
+      return;
     }
 
-    if (!options.skipBroadcast) {
-      // バー＆時間オーバーレイへリアルタイム同期
-      const payload: OverlaySyncPayload = {
-        snapshot: snap,
-        desktop: { ...this.desktop },
-        syncedAtEpochMs,
-      };
-      broadcastOverlayState(payload);
-      this.options.onStateSync?.(payload);
+    // 設定画面内のプレビューバー
+    this.barDisplay.sync(snap, syncedAtEpochMs);
+
+    // 5桁タイマー液晶＆リピート数
+    this.digitDisplay.update(
+      snap.displayMinutes,
+      snap.displaySeconds,
+      snap.activeDialUnit,
+      snap.blinkTime,
+    );
+    this.repeatCountDisplay.update(snap.displayRepeatCount, snap.blinkRepeatCount);
+
+    // 作業・休憩アイコン
+    this.badgeWork.classList.toggle('is-on', snap.repeatIcon === 'work');
+    this.badgeBreak.classList.toggle('is-on', snap.repeatIcon === 'break');
+
+    // 状態アイコン（計測半分通知・消音）
+    this.lcdIconHalf.classList.toggle('is-on', snap.showHalfNotifyIcon);
+    this.lcdIconMute.classList.toggle('is-on', snap.showMuteIcon);
+
+    // モード表示・ステータスヒント
+    this.modeIndicator.textContent = snap.mode === 'normal' ? '通常計測' : 'リピート計測';
+    this.statusHint.textContent = snap.statusLabel;
+
+    // ボタン状態更新
+    this.btnHalf.classList.toggle('is-active', snap.halfNotifyEnabled);
+    this.btnMode.disabled = !snap.canSwitchMode;
+
+    // スタート/ストップ/決定ボタンの文言と色
+    let primaryLabel = 'スタート';
+    if (snap.isAlarming) {
+      primaryLabel = '停止';
+    } else if (
+      snap.state === 'repeat-set-work' ||
+      snap.state === 'repeat-set-break' ||
+      snap.state === 'repeat-set-count'
+    ) {
+      primaryLabel = '決定';
+    } else if (snap.isRunning) {
+      primaryLabel = 'ストップ';
     }
+    this.labelStartStop.textContent = primaryLabel;
+    this.btnStartStop.classList.toggle('is-running', snap.isRunning && !snap.isAlarming);
+    this.btnStartStop.classList.toggle('is-alarming', snap.isAlarming);
+
+    // 音量スイッチ選択状態
+    this.volButtons.forEach((btn) => {
+      btn.classList.toggle('is-selected', btn.dataset.vol === snap.volume);
+    });
+
+    // 右側面 4ボタン (+10 / -10 / +1 / -1) の有効・無効とツールチップ更新
+    const unitLabel =
+      snap.state === 'repeat-set-count'
+        ? '回'
+        : snap.activeDialUnit === 'seconds'
+          ? '秒'
+          : '分';
+    this.stepButtons.forEach((btn) => {
+      btn.disabled = !snap.canAdjust;
+      const d = Number(btn.dataset.delta ?? '0');
+      const sign = d > 0 ? `+${d}` : String(d);
+      btn.title = `${sign}${unitLabel}`;
+    });
   }
 }
