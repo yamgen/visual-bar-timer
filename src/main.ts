@@ -25,6 +25,14 @@ async function bootstrap(): Promise<void> {
   if (viewMode === 'bar') {
     const container = document.getElementById('top-bar-overlay');
     if (!container) return;
+    const params = new URLSearchParams(window.location.search);
+    const initialPos = params.get('barPosition') === 'bottom' ? 'bottom' : 'top';
+    const initialThickness = Number(params.get('barThickness'));
+    document.body.dataset.barPosition = initialPos;
+    container.dataset.barPosition = initialPos;
+    if (Number.isFinite(initialThickness) && initialThickness >= 4 && initialThickness <= 32) {
+      container.style.setProperty('--bar-thickness', `${Math.round(initialThickness)}px`);
+    }
     const view = new TopBarOverlayView(container);
     subscribeOverlayState((payload) => view.applySync(payload));
     const latest = await getLatestOverlayState();

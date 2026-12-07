@@ -95,8 +95,14 @@ body {
 }
 
 /* ============================================================================
-   ビューモード切替 (bar / timer / control / preview)
+   ビューモード切替 (boot / bar / timer / control / preview)
    ============================================================================ */
+body[data-view='boot'] #top-bar-overlay,
+body[data-view='boot'] #corner-timer-overlay,
+body[data-view='boot'] #app {
+  display: none !important;
+}
+
 body[data-view='bar'] #corner-timer-overlay,
 body[data-view='bar'] #app {
   display: none !important;
@@ -112,13 +118,24 @@ body[data-view='control'] #corner-timer-overlay {
   display: none !important;
 }
 
+body[data-view='bar'] {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+}
+
+body[data-view='bar'][data-bar-position='bottom'] {
+  justify-content: flex-end;
+}
+
 body[data-view='bar'] #top-bar-overlay {
   width: 100vw;
-  height: 100vh;
+  height: var(--bar-thickness, 10px);
+  flex-shrink: 0;
 }
 
 body[data-view='timer'] #corner-timer-overlay {
-  width: 100vw;
+  width: 220px;
   height: 50px;
 }
 

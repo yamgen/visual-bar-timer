@@ -25,6 +25,7 @@ export class TopBarOverlayView {
 
   public applySync(payload: OverlaySyncPayload): void {
     const { snapshot, desktop, syncedAtEpochMs } = payload;
+    document.body.dataset.barPosition = desktop.barPosition;
     this.root.dataset.bodyColor = desktop.bodyColor;
     this.root.dataset.barPosition = desktop.barPosition;
     this.root.style.setProperty('--bar-opacity', String(desktop.barOpacity));
@@ -221,10 +222,10 @@ export class CornerTimerOverlayView {
       }
     });
 
-    const finishDrag = (e: PointerEvent) => {
-      if (pointerId === null || e.pointerId !== pointerId) return;
-      if (pill.hasPointerCapture(e.pointerId)) {
-        pill.releasePointerCapture(e.pointerId);
+    const resetDragState = () => {
+      if (pointerId === null) return;
+      if (pill.hasPointerCapture(pointerId)) {
+        pill.releasePointerCapture(pointerId);
       }
       if (dragging && isElectronEnv()) {
         endTimerWindowDrag();
@@ -234,8 +235,15 @@ export class CornerTimerOverlayView {
       dragging = false;
     };
 
+    const finishDrag = (e: PointerEvent) => {
+      if (pointerId === null || e.pointerId !== pointerId) return;
+      resetDragState();
+    };
+
     pill.addEventListener('pointerup', finishDrag);
     pill.addEventListener('pointercancel', finishDrag);
+    pill.addEventListener('lostpointercapture', finishDrag);
+    window.addEventListener('blur', resetDragState);
   }
 
   public resetPreviewPosition(): void {

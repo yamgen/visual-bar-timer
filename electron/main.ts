@@ -8,10 +8,11 @@ const APP_USER_MODEL_ID = 'com.yamgen.visual-bar-timer-plus';
 const CONTROL_WIDTH = 560;
 const CONTROL_HEIGHT = 492;
 
-// 画面上下バー（幅いっぱい × 4〜32px 可変）
+// 画面上下バー（幅いっぱい × 4〜32px 可変。ウィンドウ自体は最大高さ固定の透過クリックスルー）
 const BAR_DEFAULT_HEIGHT = 10;
 const BAR_MIN_HEIGHT = 4;
 const BAR_MAX_HEIGHT = 32;
+const BAR_WINDOW_HEIGHT = BAR_MAX_HEIGHT;
 
 // 時間表示オーバーレイ（縦50px・透過・ドラッグ移動対応）
 const TIMER_WIDTH = 220;
@@ -31,6 +32,13 @@ interface WindowBounds {
 interface Point2D {
   x: number;
   y: number;
+}
+
+interface TimerDragState {
+  offsetX: number;
+  offsetY: number;
+  lastX: number;
+  lastY: number;
 }
 
 interface StoredConfig {
@@ -60,7 +68,7 @@ let currentAlwaysOnTop = true;
 let currentBarPosition: BarPosition = 'top';
 let currentBarThickness = BAR_DEFAULT_HEIGHT;
 let lastSyncPayload: unknown = null;
-let timerDragOffset: { dx: number; dy: number } | null = null;
+let timerDragState: TimerDragState | null = null;
 
 function sanitizeBarThickness(val: unknown): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return BAR_DEFAULT_HEIGHT;
@@ -140,17 +148,13 @@ function clampControlPosition(bounds?: WindowBounds): WindowBounds {
   };
 }
 
-function getBarBounds(
-  position: BarPosition = currentBarPosition,
-  thickness: number = currentBarThickness,
-): WindowBounds {
+function getBarBounds(position: BarPosition = currentBarPosition): WindowBounds {
   const wa = screen.getPrimaryDisplay().workArea;
-  const h = sanitizeBarThickness(thickness);
   return {
     x: wa.x,
-    y: position === 'bottom' ? wa.y + wa.height - h : wa.y,
+    y: position === 'bottom' ? wa.y + wa.height - BAR_WINDOW_HEIGHT : wa.y,
     width: wa.width,
-    height: h,
+    height: BAR_WINDOW_HEIGHT,
   };
 }
 
@@ -223,13 +227,20 @@ function persistTimerPosition(pos?: Point2D): void {
 }
 
 function loadView(win: BrowserWindow, view: 'control' | 'bar' | 'timer'): void {
+  const query: Record<string, string> = { view };
+  if (view === 'bar') {
+    query.barPosition = currentBarPosition;
+    query.barThickness = String(currentBarThickness);
+  }
+
   const devServerUrl = process.env.VITE_DEV_SERVER_URL;
   if (devServerUrl) {
     const base = devServerUrl.endsWith('/') ? devServerUrl.slice(0, -1) : devServerUrl;
-    void win.loadURL(`${base}/?view=${view}`);
+    const qs = new URLSearchParams(query).toString();
+    void win.loadURL(`${base}/?${qs}`);
   } else {
     void win.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {
-      query: { view },
+      query,
     });
   }
 }
@@ -249,10 +260,12 @@ function applyAlwaysOnTopToAll(flag: boolean): void {
 
 function syncBarWindowBounds(): void {
   if (!barWindow || barWindow.isDestroyed()) return;
-  const nextBounds = getBarBounds(currentBarPosition, currentBarThickness);
-  barWindow.setResizable(true);
-  barWindow.setBounds(nextBounds);
-  barWindow.setResizable(false);
+  const nextBounds = getBarBounds(currentBarPosition);
+  // Windows の透過ウィンドウで setResizable(true) を呼ぶと
+  // WS_THICKFRAME 変更によりネイティブ枠・タイトルバーが露出する不具合があるため、
+  // resizable は一切変更せず setBounds のみで位置と幅を更新する
+  barWindow.setMinimumSize(1, BAR_WINDOW_HEIGHT);
+  barWindow.setBounds(nextBounds, false);
 }
 
 function applyBarPosition(position: BarPosition): void {
@@ -263,7 +276,8 @@ function applyBarPosition(position: BarPosition): void {
 
 function applyBarThickness(thickness: number): void {
   currentBarThickness = sanitizeBarThickness(thickness);
-  syncBarWindowBounds();
+  // バーウィンドウ自体は BAR_WINDOW_HEIGHT 固定の透過クリックスルーとし、
+  // 太さ変更はレンダラー側の CSS で滑らかに反映する
 }
 
 function showControlWindow(): void {
@@ -282,14 +296,14 @@ function repositionOverlayWindows(): void {
   syncBarWindowBounds();
   if (timerWindow && !timerWindow.isDestroyed()) {
     const stored = readStoredConfig();
-    timerWindow.setBounds(resolveCornerTimerBounds(stored.desktop?.timerPosition));
+    timerWindow.setBounds(resolveCornerTimerBounds(stored.desktop?.timerPosition), false);
   }
 }
 
 function resetTimerWindowPosition(): void {
   persistTimerPosition(undefined);
   if (timerWindow && !timerWindow.isDestroyed()) {
-    timerWindow.setBounds(getDefaultCornerTimerBounds());
+    timerWindow.setBounds(getDefaultCornerTimerBounds(), false);
   }
 }
 
@@ -393,19 +407,21 @@ function createTray(): void {
 }
 
 function createBarWindow(): void {
-  const bounds = getBarBounds(currentBarPosition, currentBarThickness);
+  const bounds = getBarBounds(currentBarPosition);
   barWindow = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
     width: bounds.width,
     height: bounds.height,
-    minWidth: 100,
-    minHeight: BAR_MIN_HEIGHT,
-    maxHeight: BAR_MAX_HEIGHT + 8,
-    useContentSize: true,
+    minWidth: 1,
+    minHeight: BAR_WINDOW_HEIGHT,
+    maxHeight: BAR_WINDOW_HEIGHT,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
     resizable: false,
     movable: false,
     minimizable: false,
@@ -414,6 +430,7 @@ function createBarWindow(): void {
     focusable: false,
     skipTaskbar: true,
     hasShadow: false,
+    show: false,
     alwaysOnTop: currentAlwaysOnTop,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -424,11 +441,19 @@ function createBarWindow(): void {
     },
   });
 
-  syncBarWindowBounds();
+  barWindow.removeMenu();
+  barWindow.setMenuBarVisibility(false);
+  barWindow.setBounds(bounds, false);
   barWindow.setIgnoreMouseEvents(true);
   if (currentAlwaysOnTop) {
     barWindow.setAlwaysOnTop(true, 'screen-saver');
   }
+
+  barWindow.once('ready-to-show', () => {
+    if (barWindow && !barWindow.isDestroyed()) {
+      barWindow.showInactive();
+    }
+  });
 
   barWindow.webContents.on('did-finish-load', () => {
     if (lastSyncPayload && barWindow && !barWindow.isDestroyed()) {
@@ -449,15 +474,18 @@ function createTimerWindow(): void {
   timerWindow = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
-    width: bounds.width,
-    height: bounds.height,
-    minWidth: 140,
+    width: TIMER_WIDTH,
+    height: TIMER_HEIGHT,
+    minWidth: TIMER_WIDTH,
+    maxWidth: TIMER_WIDTH,
     minHeight: TIMER_HEIGHT,
     maxHeight: TIMER_HEIGHT,
-    useContentSize: true,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
     resizable: false,
     movable: true,
     minimizable: false,
@@ -465,6 +493,7 @@ function createTimerWindow(): void {
     fullscreenable: false,
     skipTaskbar: true,
     hasShadow: false,
+    show: false,
     alwaysOnTop: currentAlwaysOnTop,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -475,10 +504,18 @@ function createTimerWindow(): void {
     },
   });
 
-  timerWindow.setBounds(bounds);
+  timerWindow.removeMenu();
+  timerWindow.setMenuBarVisibility(false);
+  timerWindow.setBounds(bounds, false);
   if (currentAlwaysOnTop) {
     timerWindow.setAlwaysOnTop(true, 'screen-saver');
   }
+
+  timerWindow.once('ready-to-show', () => {
+    if (timerWindow && !timerWindow.isDestroyed()) {
+      timerWindow.showInactive();
+    }
+  });
 
   timerWindow.webContents.on('did-finish-load', () => {
     if (lastSyncPayload && timerWindow && !timerWindow.isDestroyed()) {
@@ -505,18 +542,25 @@ function createControlWindow(): void {
   controlWindow = new BrowserWindow({
     x: bounds.x,
     y: bounds.y,
-    width: bounds.width,
-    height: bounds.height,
-    useContentSize: true,
+    width: CONTROL_WIDTH,
+    height: CONTROL_HEIGHT,
+    minWidth: CONTROL_WIDTH,
+    maxWidth: CONTROL_WIDTH,
+    minHeight: CONTROL_HEIGHT,
+    maxHeight: CONTROL_HEIGHT,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
+    thickFrame: false,
+    roundedCorners: false,
+    autoHideMenuBar: true,
     resizable: false,
     maximizable: false,
     fullscreenable: false,
     alwaysOnTop: currentAlwaysOnTop,
     skipTaskbar: false,
     hasShadow: false,
+    show: false,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -527,9 +571,18 @@ function createControlWindow(): void {
     },
   });
 
+  controlWindow.removeMenu();
+  controlWindow.setMenuBarVisibility(false);
+
   if (currentAlwaysOnTop) {
     controlWindow.setAlwaysOnTop(true, 'floating');
   }
+
+  controlWindow.once('ready-to-show', () => {
+    if (controlWindow && !controlWindow.isDestroyed()) {
+      controlWindow.show();
+    }
+  });
 
   let boundsTimer: NodeJS.Timeout | null = null;
   const scheduleBoundsSave = () => {
@@ -602,25 +655,58 @@ function registerIpcHandlers(): void {
     if (!timerWindow || timerWindow.isDestroyed()) return;
     const cursor = screen.getCursorScreenPoint();
     const bounds = timerWindow.getBounds();
-    timerDragOffset = {
-      dx: cursor.x - bounds.x,
-      dy: cursor.y - bounds.y,
+    timerDragState = {
+      offsetX: cursor.x - bounds.x,
+      offsetY: cursor.y - bounds.y,
+      lastX: bounds.x,
+      lastY: bounds.y,
     };
   });
 
   ipcMain.on('vbt:timer-drag-move', () => {
-    if (!timerWindow || timerWindow.isDestroyed() || !timerDragOffset) return;
+    if (!timerWindow || timerWindow.isDestroyed() || !timerDragState) return;
     const cursor = screen.getCursorScreenPoint();
-    const nextX = Math.round(cursor.x - timerDragOffset.dx);
-    const nextY = Math.round(cursor.y - timerDragOffset.dy);
-    timerWindow.setPosition(nextX, nextY, false);
+    const nextX = Math.round(cursor.x - timerDragState.offsetX);
+    const nextY = Math.round(cursor.y - timerDragState.offsetY);
+    if (nextX === timerDragState.lastX && nextY === timerDragState.lastY) return;
+    timerDragState.lastX = nextX;
+    timerDragState.lastY = nextY;
+    // Windows の高DPI (125%/150%等) 環境で setPosition() を連続呼び出しすると
+    // 丸め誤差が蓄積してウィンドウ幅が伸びる Electron の既知不具合を回避するため、
+    // 常に固定サイズ (TIMER_WIDTH x TIMER_HEIGHT) を明示して setBounds() する
+    timerWindow.setBounds(
+      {
+        x: nextX,
+        y: nextY,
+        width: TIMER_WIDTH,
+        height: TIMER_HEIGHT,
+      },
+      false,
+    );
   });
 
   ipcMain.on('vbt:timer-drag-end', () => {
-    timerDragOffset = null;
+    const finalPos = timerDragState
+      ? { x: timerDragState.lastX, y: timerDragState.lastY }
+      : null;
+    timerDragState = null;
     if (!timerWindow || timerWindow.isDestroyed()) return;
-    const bounds = timerWindow.getBounds();
-    persistTimerPosition({ x: bounds.x, y: bounds.y });
+    const pos =
+      finalPos ??
+      (() => {
+        const bounds = timerWindow.getBounds();
+        return { x: bounds.x, y: bounds.y };
+      })();
+    timerWindow.setBounds(
+      {
+        x: pos.x,
+        y: pos.y,
+        width: TIMER_WIDTH,
+        height: TIMER_HEIGHT,
+      },
+      false,
+    );
+    persistTimerPosition(pos);
   });
 
   ipcMain.handle('vbt:reset-timer-position', () => {
@@ -707,6 +793,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.whenReady().then(() => {
+    Menu.setApplicationMenu(null);
     registerIpcHandlers();
     createControlWindow();
     createBarWindow();
