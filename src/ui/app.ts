@@ -32,6 +32,7 @@ import {
   sendDesktopNotification,
   setTaskbarFlash,
   showNativeContextMenu,
+  subscribeControlVisibility,
   subscribeDisplaysChanged,
   subscribeTrayCommands,
 } from './desktopBridge';
@@ -39,6 +40,7 @@ import { LCD_ICONS } from './icons';
 import { RepeatCountDisplay, TimerDigitDisplay } from './sevenSegment';
 
 const ALL_RESET_HOLD_MS = 650;
+const TICK_INTERVAL_MS = 100;
 
 export interface VisualBarTimerAppOptions {
   onStateSync?: (payload: OverlaySyncPayload) => void;
@@ -93,9 +95,11 @@ export class VisualBarTimerApp {
   private btnResetTimerPos!: HTMLButtonElement;
 
   private saveTimer: number | null = null;
+  private tickTimer: number | null = null;
   private resetHoldTimer: number | null = null;
   private resetHoldAnimFrame: number | null = null;
   private resetTriggeredAll = false;
+  private isControlVisible = true;
   private lastRendered: TimerSnapshot | null = null;
 
   constructor(options: VisualBarTimerAppOptions = {}) {
@@ -146,27 +150,44 @@ export class VisualBarTimerApp {
     void applyBarDisplay(this.desktop.barDisplayId);
     void applyBarThickness(this.desktop.barThickness);
     this.render();
+  }
 
-    // 100ms間隔でティック更新（単調クロック差分計算のためドリフトなし・低CPU負荷）
-    window.setInterval(() => {
-      this.engine.tick();
-      const next = this.engine.getSnapshot();
-      const prev = this.lastRendered;
-      if (
-        !prev ||
-        prev.state !== next.state ||
-        prev.displayMinutes !== next.displayMinutes ||
-        prev.displaySeconds !== next.displaySeconds ||
-        prev.litBars !== next.litBars ||
-        prev.displayRepeatCount !== next.displayRepeatCount ||
-        prev.repeatIcon !== next.repeatIcon ||
-        prev.blinkTime !== next.blinkTime ||
-        prev.isRunning !== next.isRunning ||
-        prev.isAlarming !== next.isAlarming
-      ) {
-        this.render(next);
-      }
-    }, 100);
+  private syncTickLoop(shouldRun: boolean): void {
+    if (shouldRun) {
+      if (this.tickTimer !== null) return;
+      // 計測中・アラーム中のみ 100ms 間隔でティック更新（停止・待機中は完全停止して省CPU化）
+      this.tickTimer = window.setInterval(() => {
+        this.engine.tick();
+        const next = this.engine.getSnapshot();
+        const prev = this.lastRendered;
+        if (
+          !prev ||
+          prev.state !== next.state ||
+          prev.displayMinutes !== next.displayMinutes ||
+          prev.displaySeconds !== next.displaySeconds ||
+          prev.litBars !== next.litBars ||
+          prev.displayRepeatCount !== next.displayRepeatCount ||
+          prev.repeatIcon !== next.repeatIcon ||
+          prev.blinkTime !== next.blinkTime ||
+          prev.isRunning !== next.isRunning ||
+          prev.isAlarming !== next.isAlarming
+        ) {
+          this.render(next);
+        }
+      }, TICK_INTERVAL_MS);
+    } else if (this.tickTimer !== null) {
+      window.clearInterval(this.tickTimer);
+      this.tickTimer = null;
+    }
+  }
+
+  private setControlVisible(visible: boolean): void {
+    if (this.isControlVisible === visible) return;
+    this.isControlVisible = visible;
+    this.barDisplay.setPaused(!visible);
+    if (visible) {
+      this.render(undefined, { skipBroadcast: true });
+    }
   }
 
   public showControlPanel(): void {
@@ -174,6 +195,7 @@ export class VisualBarTimerApp {
       void openControlWindow();
     } else {
       this.shellEl.classList.remove('is-panel-hidden');
+      this.setControlVisible(true);
     }
   }
 
@@ -182,6 +204,7 @@ export class VisualBarTimerApp {
       void hideControlWindow();
     } else {
       this.shellEl.classList.add('is-panel-hidden');
+      this.setControlVisible(false);
     }
   }
 
@@ -622,6 +645,16 @@ export class VisualBarTimerApp {
       this.renderDisplaySelectOptions();
     });
 
+    // 設定ウィンドウの表示/非表示に連動して非表示中のDOM・バー描画を停止
+    subscribeControlVisibility((visible) => {
+      this.setControlVisible(visible);
+    });
+    document.addEventListener('visibilitychange', () => {
+      if (!isElectronEnv()) {
+        this.setControlVisible(!document.hidden && !this.shellEl.classList.contains('is-panel-hidden'));
+      }
+    });
+
     // キーボードショートカット
     window.addEventListener('keydown', (e) => {
       if (
@@ -750,82 +783,94 @@ export class VisualBarTimerApp {
     this.chkFlash.checked = this.desktop.flashTaskbar;
   }
 
-  private render(snapshot?: TimerSnapshot): void {
+  private render(
+    snapshot?: TimerSnapshot,
+    options: { skipBroadcast?: boolean } = {},
+  ): void {
     const snap = snapshot ?? this.engine.getSnapshot();
     const syncedAtEpochMs = Date.now();
     this.lastRendered = snap;
+    this.syncTickLoop(snap.isRunning);
 
-    // 設定画面内のなめらかプレビューバー
-    this.barDisplay.sync(snap, syncedAtEpochMs);
+    // 設定画面が非表示の間は設定画面側の DOM 更新・プレビューバー描画をスキップする
+    if (this.isControlVisible) {
+      // 設定画面内のプレビューバー
+      this.barDisplay.sync(snap, syncedAtEpochMs);
 
-    // 5桁タイマー液晶＆リピート数
-    this.digitDisplay.update(
-      snap.displayMinutes,
-      snap.displaySeconds,
-      snap.activeDialUnit,
-      snap.blinkTime,
-    );
-    this.repeatCountDisplay.update(snap.displayRepeatCount, snap.blinkRepeatCount);
+      // 5桁タイマー液晶＆リピート数
+      this.digitDisplay.update(
+        snap.displayMinutes,
+        snap.displaySeconds,
+        snap.activeDialUnit,
+        snap.blinkTime,
+      );
+      this.repeatCountDisplay.update(snap.displayRepeatCount, snap.blinkRepeatCount);
 
-    // 作業・休憩アイコン
-    this.badgeWork.classList.toggle('is-on', snap.repeatIcon === 'work');
-    this.badgeBreak.classList.toggle('is-on', snap.repeatIcon === 'break');
+      // 作業・休憩アイコン
+      this.badgeWork.classList.toggle('is-on', snap.repeatIcon === 'work');
+      this.badgeBreak.classList.toggle('is-on', snap.repeatIcon === 'break');
 
-    // 状態アイコン（計測半分通知・消音）
-    this.lcdIconHalf.classList.toggle('is-on', snap.showHalfNotifyIcon);
-    this.lcdIconMute.classList.toggle('is-on', snap.showMuteIcon);
+      // 状態アイコン（計測半分通知・消音）
+      this.lcdIconHalf.classList.toggle('is-on', snap.showHalfNotifyIcon);
+      this.lcdIconMute.classList.toggle('is-on', snap.showMuteIcon);
 
-    // モード表示・ステータスヒント
-    this.modeIndicator.textContent = snap.mode === 'normal' ? '通常計測' : 'リピート計測';
-    this.statusHint.textContent = snap.statusLabel;
+      // モード表示・ステータスヒント
+      this.modeIndicator.textContent = snap.mode === 'normal' ? '通常計測' : 'リピート計測';
+      this.statusHint.textContent = snap.statusLabel;
 
-    // ボタン状態更新
-    this.btnHalf.classList.toggle('is-active', snap.halfNotifyEnabled);
-    this.btnMode.disabled = !snap.canSwitchMode;
+      // ボタン状態更新
+      this.btnHalf.classList.toggle('is-active', snap.halfNotifyEnabled);
+      this.btnMode.disabled = !snap.canSwitchMode;
 
-    // スタート/ストップ/決定ボタンの文言と色
-    let primaryLabel = 'スタート';
-    if (snap.isAlarming) {
-      primaryLabel = '停止';
-    } else if (
-      snap.state === 'repeat-set-work' ||
-      snap.state === 'repeat-set-break' ||
-      snap.state === 'repeat-set-count'
-    ) {
-      primaryLabel = '決定';
-    } else if (snap.isRunning) {
-      primaryLabel = 'ストップ';
+      // スタート/ストップ/決定ボタンの文言と色
+      let primaryLabel = 'スタート';
+      if (snap.isAlarming) {
+        primaryLabel = '停止';
+      } else if (
+        snap.state === 'repeat-set-work' ||
+        snap.state === 'repeat-set-break' ||
+        snap.state === 'repeat-set-count'
+      ) {
+        primaryLabel = '決定';
+      } else if (snap.isRunning) {
+        primaryLabel = 'ストップ';
+      }
+      this.labelStartStop.textContent = primaryLabel;
+      this.btnStartStop.classList.toggle('is-running', snap.isRunning && !snap.isAlarming);
+      this.btnStartStop.classList.toggle('is-alarming', snap.isAlarming);
+
+      // 音量スイッチ選択状態
+      this.volButtons.forEach((btn) => {
+        btn.classList.toggle('is-selected', btn.dataset.vol === snap.volume);
+      });
+
+      // 右側面 4ボタン (+10 / -10 / +1 / -1) の有効・無効とツールチップ更新
+      const unitLabel =
+        snap.state === 'repeat-set-count'
+          ? '回'
+          : snap.activeDialUnit === 'seconds'
+            ? '秒'
+            : '分';
+      this.stepButtons.forEach((btn) => {
+        btn.disabled = !snap.canAdjust;
+        const d = Number(btn.dataset.delta ?? '0');
+        const sign = d > 0 ? `+${d}` : String(d);
+        btn.title = `${sign}${unitLabel}`;
+      });
+    } else {
+      // 最新スナップショットだけ保持しておき、再表示時に即座に反映できるようにする
+      this.barDisplay.sync(snap, syncedAtEpochMs);
     }
-    this.labelStartStop.textContent = primaryLabel;
-    this.btnStartStop.classList.toggle('is-running', snap.isRunning && !snap.isAlarming);
-    this.btnStartStop.classList.toggle('is-alarming', snap.isAlarming);
 
-    // 音量スイッチ選択状態
-    this.volButtons.forEach((btn) => {
-      btn.classList.toggle('is-selected', btn.dataset.vol === snap.volume);
-    });
-
-    // 右側面 4ボタン (+10 / -10 / +1 / -1) の有効・無効とツールチップ更新
-    const unitLabel =
-      snap.state === 'repeat-set-count'
-        ? '回'
-        : snap.activeDialUnit === 'seconds'
-          ? '秒'
-          : '分';
-    this.stepButtons.forEach((btn) => {
-      btn.disabled = !snap.canAdjust;
-      const d = Number(btn.dataset.delta ?? '0');
-      const sign = d > 0 ? `+${d}` : String(d);
-      btn.title = `${sign}${unitLabel}`;
-    });
-
-    // バー＆時間オーバーレイへリアルタイム同期
-    const payload: OverlaySyncPayload = {
-      snapshot: snap,
-      desktop: { ...this.desktop },
-      syncedAtEpochMs,
-    };
-    broadcastOverlayState(payload);
-    this.options.onStateSync?.(payload);
+    if (!options.skipBroadcast) {
+      // バー＆時間オーバーレイへリアルタイム同期
+      const payload: OverlaySyncPayload = {
+        snapshot: snap,
+        desktop: { ...this.desktop },
+        syncedAtEpochMs,
+      };
+      broadcastOverlayState(payload);
+      this.options.onStateSync?.(payload);
+    }
   }
 }

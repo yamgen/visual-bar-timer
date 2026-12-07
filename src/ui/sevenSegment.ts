@@ -40,6 +40,7 @@ export class SevenSegDigit {
   public readonly el: SVGSVGElement;
   private readonly polys = new Map<string, SVGPolygonElement>();
   private readonly narrow: boolean;
+  private lastValue: string | null = null;
 
   constructor(narrow = false, className = 'vbt-digit-svg') {
     this.narrow = narrow;
@@ -62,6 +63,8 @@ export class SevenSegDigit {
   }
 
   public setDigit(value: string): void {
+    if (this.lastValue === value) return;
+    this.lastValue = value;
     const active = DIGIT_SEGMENTS[value] ?? [];
     for (const [key, poly] of this.polys.entries()) {
       const on = active.includes(key);
@@ -82,6 +85,11 @@ export class TimerDigitDisplay {
   private readonly minUnitMark: HTMLSpanElement;
   private readonly secUnitMark: HTMLSpanElement;
   private readonly root: HTMLDivElement;
+
+  private lastMinutes: number | null = null;
+  private lastSeconds: number | null = null;
+  private lastActiveUnit: 'minutes' | 'seconds' | null | undefined = undefined;
+  private lastBlink: boolean | null = null;
 
   constructor(container: HTMLElement, onSelectUnit?: (unit: 'minutes' | 'seconds') => void) {
     container.innerHTML = '';
@@ -159,23 +167,35 @@ export class TimerDigitDisplay {
     const clampedMin = Math.max(0, Math.min(199, Math.floor(minutes)));
     const clampedSec = Math.max(0, Math.min(59, Math.floor(seconds)));
 
-    const h = clampedMin >= 100 ? '1' : '';
-    const mStr = String(clampedMin % 100).padStart(2, '0');
-    const sStr = String(clampedSec).padStart(2, '0');
+    if (clampedMin !== this.lastMinutes || clampedSec !== this.lastSeconds) {
+      const h = clampedMin >= 100 ? '1' : '';
+      const mStr = String(clampedMin % 100).padStart(2, '0');
+      const sStr = String(clampedSec).padStart(2, '0');
 
-    this.minHundreds.setDigit(h);
-    this.minTens.setDigit(mStr[0]);
-    this.minOnes.setDigit(mStr[1]);
-    this.secTens.setDigit(sStr[0]);
-    this.secOnes.setDigit(sStr[1]);
+      this.minHundreds.setDigit(h);
+      this.minTens.setDigit(mStr[0]);
+      this.minOnes.setDigit(mStr[1]);
+      this.secTens.setDigit(sStr[0]);
+      this.secOnes.setDigit(sStr[1]);
 
-    this.minUnitMark.classList.toggle('is-visible', activeUnit === 'minutes');
-    this.secUnitMark.classList.toggle('is-visible', activeUnit === 'seconds');
-    this.root.classList.toggle('is-blinking', blink);
-    this.root.setAttribute(
-      'aria-label',
-      `${clampedMin}分${String(clampedSec).padStart(2, '0')}秒`,
-    );
+      this.root.setAttribute(
+        'aria-label',
+        `${clampedMin}分${sStr}秒`,
+      );
+      this.lastMinutes = clampedMin;
+      this.lastSeconds = clampedSec;
+    }
+
+    if (this.lastActiveUnit !== activeUnit) {
+      this.minUnitMark.classList.toggle('is-visible', activeUnit === 'minutes');
+      this.secUnitMark.classList.toggle('is-visible', activeUnit === 'seconds');
+      this.lastActiveUnit = activeUnit;
+    }
+
+    if (this.lastBlink !== blink) {
+      this.root.classList.toggle('is-blinking', blink);
+      this.lastBlink = blink;
+    }
   }
 }
 
@@ -183,6 +203,9 @@ export class RepeatCountDisplay {
   private readonly tens: SevenSegDigit;
   private readonly ones: SevenSegDigit;
   private readonly root: HTMLDivElement;
+
+  private lastCount: number | null | undefined = undefined;
+  private lastBlink: boolean | null = null;
 
   constructor(container: HTMLElement) {
     container.innerHTML = '';
@@ -202,6 +225,12 @@ export class RepeatCountDisplay {
   }
 
   public update(count: number | null, blink: boolean): void {
+    if (this.lastCount === count && this.lastBlink === blink) {
+      return;
+    }
+    this.lastCount = count;
+    this.lastBlink = blink;
+
     if (count === null) {
       this.root.classList.remove('is-visible', 'is-blinking');
       this.tens.setDigit('');

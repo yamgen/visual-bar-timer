@@ -233,7 +233,6 @@ body[data-view='preview'] #app.is-panel-hidden {
   );
   opacity: var(--lcd-brightness);
   clip-path: inset(0 100% 0 0);
-  will-change: clip-path;
 }
 
 /* ほのかな立体グロス */
@@ -272,7 +271,7 @@ body[data-view='preview'] #app.is-panel-hidden {
   pointer-events: none;
 }
 
-/* 静止状態(設定・リセット時)のみ短くイージング、計測中は60fps rAFに直結 */
+/* 静止状態(設定・リセット時)のみ短くイージング、計測中はステップ更新で省CPU化 */
 .vbt-smooth-bar-track.is-easing .vbt-smooth-bar-fill {
   transition: clip-path 0.18s cubic-bezier(0.22, 1, 0.36, 1);
 }
@@ -282,13 +281,13 @@ body[data-view='preview'] #app.is-panel-hidden {
   position: absolute;
   top: 0;
   bottom: 0;
+  left: 0;
   width: 3px;
   margin-left: -2px;
   background: linear-gradient(90deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, 0.92));
   box-shadow: 0 0 8px rgba(255, 255, 255, 0.7);
   opacity: 0;
   pointer-events: none;
-  will-change: left;
 }
 
 .vbt-smooth-bar-tip.is-visible {
@@ -330,12 +329,15 @@ body[data-view='preview'] #app.is-panel-hidden {
   background: var(--corner-bg);
   border: 1px solid var(--corner-border);
   box-shadow: var(--corner-shadow);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   overflow: hidden;
   cursor: grab;
   opacity: var(--timer-opacity, 0.85);
   transition: background-color 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease, opacity 0.15s ease;
+}
+
+body[data-view='preview'] .vbt-corner-pill {
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
 }
 
 .vbt-corner-pill:hover {
@@ -433,12 +435,13 @@ body[data-view='preview'] #app.is-panel-hidden {
 
 .vbt-corner-digits .seg {
   fill: var(--corner-digit-off);
+  transition: none;
 }
 
 .vbt-corner-digits .seg.is-on {
   fill: var(--corner-digit-on);
   opacity: var(--lcd-brightness);
-  filter: drop-shadow(0 0 3px rgba(244, 247, 251, calc(var(--lcd-glow-alpha) * 0.7)));
+  filter: none;
 }
 
 [data-body-color='white'] .vbt-corner-digits .seg.is-on {

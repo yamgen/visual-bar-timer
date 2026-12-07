@@ -4,15 +4,44 @@ import { AlarmKind, VolumeLevel } from '../core/types';
  * Web Audio API を用いてキングジム VBT20 の電子ピエゾブザー風サウンドを合成するエンジン。
  * 外部音声ファイルに依存せず、大・小・消音の3段階を正確に制御する。
  */
+const AUDIO_IDLE_SUSPEND_DELAY_MS = 1500;
+
 export class SoundEngine {
   private ctx: AudioContext | null = null;
   private alarmTimerId: number | null = null;
+  private suspendTimerId: number | null = null;
   private activeOscillators = new Set<OscillatorNode>();
+
+  private clearSuspendTimer(): void {
+    if (this.suspendTimerId !== null) {
+      window.clearTimeout(this.suspendTimerId);
+      this.suspendTimerId = null;
+    }
+  }
+
+  private scheduleSuspend(delayMs = AUDIO_IDLE_SUSPEND_DELAY_MS): void {
+    this.clearSuspendTimer();
+    if (!this.ctx || this.alarmTimerId !== null) return;
+    this.suspendTimerId = window.setTimeout(() => {
+      this.suspendTimerId = null;
+      if (
+        this.ctx &&
+        this.ctx.state === 'running' &&
+        this.activeOscillators.size === 0 &&
+        this.alarmTimerId === null
+      ) {
+        void this.ctx.suspend().catch(() => {
+          // ignore
+        });
+      }
+    }, delayMs);
+  }
 
   private ensureContext(): AudioContext | null {
     if (typeof window === 'undefined') return null;
     const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
     if (!AudioCtx) return null;
+    this.clearSuspendTimer();
     if (!this.ctx) {
       this.ctx = new AudioCtx();
     }
@@ -73,6 +102,9 @@ export class SoundEngine {
       osc.disconnect();
       filter.disconnect();
       gain.disconnect();
+      if (this.activeOscillators.size === 0 && this.alarmTimerId === null) {
+        this.scheduleSuspend();
+      }
     };
 
     osc.start(start);
@@ -145,5 +177,6 @@ export class SoundEngine {
       }
     }
     this.activeOscillators.clear();
+    this.scheduleSuspend();
   }
 }

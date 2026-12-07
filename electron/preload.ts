@@ -25,6 +25,7 @@ export interface ElectronVbtApi {
   sendOverlayAction: (action: string) => Promise<void>;
   openControlWindow: () => Promise<void>;
   hideControlWindow: () => Promise<void>;
+  onControlVisibilityChanged: (callback: (visible: boolean) => void) => () => void;
 }
 
 const api: ElectronVbtApi = {
@@ -70,6 +71,13 @@ const api: ElectronVbtApi = {
   sendOverlayAction: (action) => ipcRenderer.invoke('vbt:overlay-action', action),
   openControlWindow: () => ipcRenderer.invoke('vbt:open-control-window'),
   hideControlWindow: () => ipcRenderer.invoke('vbt:hide-control-window'),
+  onControlVisibilityChanged: (callback) => {
+    const handler = (_event: Electron.IpcRendererEvent, visible: boolean) => {
+      callback(Boolean(visible));
+    };
+    ipcRenderer.on('vbt:control-visibility', handler);
+    return () => ipcRenderer.removeListener('vbt:control-visibility', handler);
+  },
 };
 
 contextBridge.exposeInMainWorld('vbtDesktop', api);

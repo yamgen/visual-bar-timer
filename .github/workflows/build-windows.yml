@@ -67,12 +67,16 @@ jobs:
           > **Note**: 未署名ビルドのため、初回起動時に Windows Defender SmartScreen が表示された場合は「詳細情報」→「実行」から起動してください。
           "@
 
+          $isPrerelease = $tag -match '-'
+
           $releaseExists = $false
           gh release view $tag 2>$null
           if ($LASTEXITCODE -eq 0) { $releaseExists = $true }
 
           if ($releaseExists) {
             gh release upload $tag $files --clobber
+          } elseif ($isPrerelease) {
+            gh release create $tag $files --prerelease --title "Visual Bar Timer Plus $tag" --notes $notes
           } else {
             gh release create $tag $files --title "Visual Bar Timer Plus $tag" --notes $notes
           }

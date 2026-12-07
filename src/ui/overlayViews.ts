@@ -17,6 +17,10 @@ const DRAG_THRESHOLD_PX = 3;
 export class TopBarOverlayView {
   private readonly root: HTMLElement;
   private readonly barDisplay: BarDisplay;
+  private lastBodyColor: string | null = null;
+  private lastBarPosition: string | null = null;
+  private lastBarOpacity: number | null = null;
+  private lastBarThickness: number | null = null;
 
   constructor(container: HTMLElement) {
     this.root = container;
@@ -25,11 +29,23 @@ export class TopBarOverlayView {
 
   public applySync(payload: OverlaySyncPayload): void {
     const { snapshot, desktop, syncedAtEpochMs } = payload;
-    document.body.dataset.barPosition = desktop.barPosition;
-    this.root.dataset.bodyColor = desktop.bodyColor;
-    this.root.dataset.barPosition = desktop.barPosition;
-    this.root.style.setProperty('--bar-opacity', String(desktop.barOpacity));
-    this.root.style.setProperty('--bar-thickness', `${desktop.barThickness}px`);
+    if (this.lastBarPosition !== desktop.barPosition) {
+      document.body.dataset.barPosition = desktop.barPosition;
+      this.root.dataset.barPosition = desktop.barPosition;
+      this.lastBarPosition = desktop.barPosition;
+    }
+    if (this.lastBodyColor !== desktop.bodyColor) {
+      this.root.dataset.bodyColor = desktop.bodyColor;
+      this.lastBodyColor = desktop.bodyColor;
+    }
+    if (this.lastBarOpacity !== desktop.barOpacity) {
+      this.root.style.setProperty('--bar-opacity', String(desktop.barOpacity));
+      this.lastBarOpacity = desktop.barOpacity;
+    }
+    if (this.lastBarThickness !== desktop.barThickness) {
+      this.root.style.setProperty('--bar-thickness', `${desktop.barThickness}px`);
+      this.lastBarThickness = desktop.barThickness;
+    }
     this.barDisplay.sync(snapshot, syncedAtEpochMs);
   }
 
@@ -59,6 +75,18 @@ export class CornerTimerOverlayView {
   private readonly iconMute: HTMLSpanElement;
   private readonly btnToggle: HTMLButtonElement;
   private readonly btnSettings: HTMLButtonElement;
+
+  private lastBodyColor: string | null = null;
+  private lastTimerOpacity: number | null = null;
+  private lastZone: string | null = null;
+  private lastIsAlarming: boolean | null = null;
+  private lastIsRunningVisual: boolean | null = null;
+  private lastPhaseKey: string | null = null;
+  private lastRepeatCount: number | null | undefined = undefined;
+  private lastRepeatBlink: boolean | null = null;
+  private lastHalfOn: boolean | null = null;
+  private lastMuteOn: boolean | null = null;
+  private lastToggleMode: 'alarming' | 'running' | 'idle' | null = null;
 
   constructor(container: HTMLElement, callbacks: CornerTimerCallbacks) {
     this.root = container;
@@ -256,8 +284,14 @@ export class CornerTimerOverlayView {
   public applySync(payload: OverlaySyncPayload): void {
     const { snapshot, desktop } = payload;
 
-    this.root.dataset.bodyColor = desktop.bodyColor;
-    this.root.style.setProperty('--timer-opacity', String(desktop.timerOpacity));
+    if (this.lastBodyColor !== desktop.bodyColor) {
+      this.root.dataset.bodyColor = desktop.bodyColor;
+      this.lastBodyColor = desktop.bodyColor;
+    }
+    if (this.lastTimerOpacity !== desktop.timerOpacity) {
+      this.root.style.setProperty('--timer-opacity', String(desktop.timerOpacity));
+      this.lastTimerOpacity = desktop.timerOpacity;
+    }
 
     this.digitDisplay.update(
       snapshot.displayMinutes,
@@ -267,61 +301,105 @@ export class CornerTimerOverlayView {
     );
 
     const zone = snapshot.isAlarming ? 'red' : getProgressZoneColor(snapshot.barProgress);
-    this.accentBar.dataset.zone = zone;
-    this.pill.classList.toggle('is-alarming', snapshot.isAlarming);
-    this.pill.classList.toggle('is-running', snapshot.isRunning && !snapshot.isAlarming);
+    if (this.lastZone !== zone) {
+      this.accentBar.dataset.zone = zone;
+      this.lastZone = zone;
+    }
 
-    // フェーズ / モード表示
-    if (snapshot.repeatIcon === 'work') {
-      this.metaPhase.className = 'vbt-corner-phase is-work is-visible';
-      this.metaPhase.innerHTML = `${LCD_ICONS.work}`;
-      this.metaPhase.title = '作業時間';
-      this.metaMode.classList.remove('is-visible');
-    } else if (snapshot.repeatIcon === 'break') {
-      this.metaPhase.className = 'vbt-corner-phase is-break is-visible';
-      this.metaPhase.innerHTML = `${LCD_ICONS.break}`;
-      this.metaPhase.title = '休憩時間';
-      this.metaMode.classList.remove('is-visible');
-    } else {
-      this.metaPhase.className = 'vbt-corner-phase';
-      this.metaPhase.innerHTML = '';
-      if (snapshot.barDirection === 'countup') {
-        this.metaMode.textContent = 'UP';
-        this.metaMode.classList.add('is-visible');
-      } else {
-        this.metaMode.textContent = '';
+    if (this.lastIsAlarming !== snapshot.isAlarming) {
+      this.pill.classList.toggle('is-alarming', snapshot.isAlarming);
+      this.lastIsAlarming = snapshot.isAlarming;
+    }
+
+    const isRunningVisual = snapshot.isRunning && !snapshot.isAlarming;
+    if (this.lastIsRunningVisual !== isRunningVisual) {
+      this.pill.classList.toggle('is-running', isRunningVisual);
+      this.lastIsRunningVisual = isRunningVisual;
+    }
+
+    // フェーズ / モード表示（変化時のみ innerHTML / クラスを更新）
+    const phaseKey =
+      snapshot.repeatIcon === 'work'
+        ? 'work'
+        : snapshot.repeatIcon === 'break'
+          ? 'break'
+          : snapshot.barDirection === 'countup'
+            ? 'countup'
+            : 'none';
+    if (this.lastPhaseKey !== phaseKey) {
+      this.lastPhaseKey = phaseKey;
+      if (phaseKey === 'work') {
+        this.metaPhase.className = 'vbt-corner-phase is-work is-visible';
+        this.metaPhase.innerHTML = `${LCD_ICONS.work}`;
+        this.metaPhase.title = '作業時間';
         this.metaMode.classList.remove('is-visible');
+      } else if (phaseKey === 'break') {
+        this.metaPhase.className = 'vbt-corner-phase is-break is-visible';
+        this.metaPhase.innerHTML = `${LCD_ICONS.break}`;
+        this.metaPhase.title = '休憩時間';
+        this.metaMode.classList.remove('is-visible');
+      } else {
+        this.metaPhase.className = 'vbt-corner-phase';
+        this.metaPhase.innerHTML = '';
+        if (phaseKey === 'countup') {
+          this.metaMode.textContent = 'UP';
+          this.metaMode.classList.add('is-visible');
+        } else {
+          this.metaMode.textContent = '';
+          this.metaMode.classList.remove('is-visible');
+        }
       }
     }
 
-    if (snapshot.displayRepeatCount !== null) {
-      this.metaRepeat.textContent = `×${String(snapshot.displayRepeatCount).padStart(2, '0')}`;
-      this.metaRepeat.classList.add('is-visible');
-      this.metaRepeat.classList.toggle('is-blinking', snapshot.blinkRepeatCount);
-    } else {
-      this.metaRepeat.textContent = '';
-      this.metaRepeat.classList.remove('is-visible', 'is-blinking');
+    if (
+      this.lastRepeatCount !== snapshot.displayRepeatCount ||
+      this.lastRepeatBlink !== snapshot.blinkRepeatCount
+    ) {
+      this.lastRepeatCount = snapshot.displayRepeatCount;
+      this.lastRepeatBlink = snapshot.blinkRepeatCount;
+      if (snapshot.displayRepeatCount !== null) {
+        this.metaRepeat.textContent = `×${String(snapshot.displayRepeatCount).padStart(2, '0')}`;
+        this.metaRepeat.classList.add('is-visible');
+        this.metaRepeat.classList.toggle('is-blinking', snapshot.blinkRepeatCount);
+      } else {
+        this.metaRepeat.textContent = '';
+        this.metaRepeat.classList.remove('is-visible', 'is-blinking');
+      }
     }
 
-    this.iconHalf.classList.toggle('is-on', snapshot.showHalfNotifyIcon);
-    this.iconMute.classList.toggle('is-on', snapshot.showMuteIcon);
-
-    // クイックトグルボタンのアイコン状態
-    if (snapshot.isAlarming) {
-      this.btnToggle.innerHTML = LCD_ICONS.stop;
-      this.btnToggle.title = 'アラーム停止';
-      this.btnToggle.classList.add('is-alarming');
-      this.btnToggle.classList.remove('is-running');
-    } else if (snapshot.isRunning) {
-      this.btnToggle.innerHTML = LCD_ICONS.pause;
-      this.btnToggle.title = '一時停止';
-      this.btnToggle.classList.add('is-running');
-      this.btnToggle.classList.remove('is-alarming');
-    } else {
-      this.btnToggle.innerHTML = LCD_ICONS.play;
-      this.btnToggle.title = 'スタート';
-      this.btnToggle.classList.remove('is-running', 'is-alarming');
+    if (this.lastHalfOn !== snapshot.showHalfNotifyIcon) {
+      this.iconHalf.classList.toggle('is-on', snapshot.showHalfNotifyIcon);
+      this.lastHalfOn = snapshot.showHalfNotifyIcon;
     }
-    this.btnSettings.title = '設定・操作画面を開く';
+    if (this.lastMuteOn !== snapshot.showMuteIcon) {
+      this.iconMute.classList.toggle('is-on', snapshot.showMuteIcon);
+      this.lastMuteOn = snapshot.showMuteIcon;
+    }
+
+    // クイックトグルボタンのアイコン状態（状態遷移時のみ SVG を差し替え）
+    const toggleMode: 'alarming' | 'running' | 'idle' = snapshot.isAlarming
+      ? 'alarming'
+      : snapshot.isRunning
+        ? 'running'
+        : 'idle';
+    if (this.lastToggleMode !== toggleMode) {
+      this.lastToggleMode = toggleMode;
+      if (toggleMode === 'alarming') {
+        this.btnToggle.innerHTML = LCD_ICONS.stop;
+        this.btnToggle.title = 'アラーム停止';
+        this.btnToggle.classList.add('is-alarming');
+        this.btnToggle.classList.remove('is-running');
+      } else if (toggleMode === 'running') {
+        this.btnToggle.innerHTML = LCD_ICONS.pause;
+        this.btnToggle.title = '一時停止';
+        this.btnToggle.classList.add('is-running');
+        this.btnToggle.classList.remove('is-alarming');
+      } else {
+        this.btnToggle.innerHTML = LCD_ICONS.play;
+        this.btnToggle.title = 'スタート';
+        this.btnToggle.classList.remove('is-running', 'is-alarming');
+      }
+      this.btnSettings.title = '設定・操作画面を開く';
+    }
   }
 }

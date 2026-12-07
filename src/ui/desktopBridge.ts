@@ -33,6 +33,7 @@ interface WindowVbtDesktopApi {
   sendOverlayAction: (action: string) => Promise<void>;
   openControlWindow: () => Promise<void>;
   hideControlWindow: () => Promise<void>;
+  onControlVisibilityChanged?: (callback: (visible: boolean) => void) => () => void;
 }
 
 declare global {
@@ -315,4 +316,11 @@ export async function sendOverlayAction(action: string): Promise<void> {
   if (window.vbtDesktop) {
     await window.vbtDesktop.sendOverlayAction(action);
   }
+}
+
+export function subscribeControlVisibility(handler: (visible: boolean) => void): () => void {
+  if (window.vbtDesktop?.onControlVisibilityChanged) {
+    return window.vbtDesktop.onControlVisibilityChanged(handler);
+  }
+  return () => {};
 }

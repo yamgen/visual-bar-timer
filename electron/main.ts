@@ -712,8 +712,26 @@ function createControlWindow(): void {
     controlWindow?.flashFrame(false);
   });
 
-  controlWindow.on('show', () => updateTrayMenu());
-  controlWindow.on('hide', () => updateTrayMenu());
+  const notifyControlVisibility = (visible: boolean) => {
+    if (controlWindow && !controlWindow.isDestroyed()) {
+      controlWindow.webContents.send('vbt:control-visibility', visible);
+    }
+  };
+
+  controlWindow.on('show', () => {
+    notifyControlVisibility(true);
+    updateTrayMenu();
+  });
+  controlWindow.on('hide', () => {
+    notifyControlVisibility(false);
+    updateTrayMenu();
+  });
+  controlWindow.on('minimize', () => {
+    notifyControlVisibility(false);
+  });
+  controlWindow.on('restore', () => {
+    notifyControlVisibility(true);
+  });
 
   controlWindow.on('close', (event) => {
     persistControlBounds();
