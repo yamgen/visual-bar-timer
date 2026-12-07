@@ -51,12 +51,23 @@ export interface PersistedTimerState {
   volume: VolumeLevel;
 }
 
+export interface DisplayInfo {
+  id: number;
+  label: string;
+  isPrimary: boolean;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+}
+
 export interface DesktopSettings {
   bodyColor: BodyColor;
   alwaysOnTop: boolean;
   compactControls: boolean;
   autoHideControlOnStart?: boolean;
   barPosition: BarPosition;
+  barDisplayId: number | null;
   barThickness: number;
   barOpacity: number;
   timerOpacity: number;

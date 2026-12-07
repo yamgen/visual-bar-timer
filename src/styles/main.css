@@ -178,7 +178,7 @@ body[data-view='preview'] #corner-timer-overlay {
 
 body[data-view='preview'] #app {
   width: min(560px, calc(100vw - 24px));
-  height: min(492px, calc(100vh - 96px));
+  height: min(520px, calc(100vh - 96px));
   transition: opacity 0.18s ease, transform 0.18s ease;
 }
 
@@ -1344,6 +1344,74 @@ body[data-view='preview'] #app.is-panel-hidden {
 .vbt-setting-label {
   color: var(--body-text);
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.vbt-select-row {
+  cursor: pointer;
+}
+
+.vbt-select-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  max-width: 162px;
+}
+
+.vbt-select-wrap::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid var(--body-text-muted);
+  border-bottom: 1.5px solid var(--body-text-muted);
+  transform: translateY(-65%) rotate(45deg);
+  pointer-events: none;
+}
+
+.vbt-select {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 100%;
+  height: 24px;
+  padding: 0 22px 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--btn-border);
+  background-color: var(--btn-bg);
+  color: var(--btn-text);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 22px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  cursor: pointer;
+  color-scheme: dark;
+  transition: background-color 0.12s ease, border-color 0.12s ease;
+}
+
+[data-body-color='white'] .vbt-select {
+  color-scheme: light;
+}
+
+.vbt-select:hover {
+  background-color: var(--btn-bg-hover);
+  border-color: rgba(56, 189, 248, 0.5);
+}
+
+.vbt-select:focus {
+  outline: none;
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.35);
+}
+
+.vbt-select option {
+  background-color: var(--btn-bg);
+  color: var(--btn-text);
 }
 
 .vbt-seg-control {

@@ -1,9 +1,15 @@
 import { SoundEngine } from '../audio/soundEngine';
+import {
+  BAR_DISPLAY_PRIMARY_VALUE,
+  buildBarDisplaySelectOptions,
+  parseBarDisplaySelectValue,
+} from '../core/displayUtils';
 import { TimerEngine } from '../core/timerEngine';
 import {
   BarPosition,
   BodyColor,
   DesktopSettings,
+  DisplayInfo,
   OverlaySyncPayload,
   TimerSnapshot,
   VolumeLevel,
@@ -11,10 +17,12 @@ import {
 import { BarDisplay } from './barDisplay';
 import {
   applyAlwaysOnTop,
+  applyBarDisplay,
   applyBarPosition,
   applyBarThickness,
   broadcastOverlayState,
   closeApplication,
+  getAvailableDisplays,
   hideControlWindow,
   isElectronEnv,
   loadFullConfig,
@@ -24,6 +32,7 @@ import {
   sendDesktopNotification,
   setTaskbarFlash,
   showNativeContextMenu,
+  subscribeDisplaysChanged,
   subscribeTrayCommands,
 } from './desktopBridge';
 import { LCD_ICONS } from './icons';
@@ -40,6 +49,7 @@ export class VisualBarTimerApp {
   private readonly options: VisualBarTimerAppOptions;
   private engine!: TimerEngine;
   private desktop!: DesktopSettings;
+  private availableDisplays: DisplayInfo[] = [];
   private readonly sound = new SoundEngine();
 
   private barDisplay!: BarDisplay;
@@ -69,6 +79,7 @@ export class VisualBarTimerApp {
   private optColorWhite!: HTMLButtonElement;
   private optBarTop!: HTMLButtonElement;
   private optBarBottom!: HTMLButtonElement;
+  private selectBarDisplay!: HTMLSelectElement;
   private rangeBarThickness!: HTMLInputElement;
   private valBarThickness!: HTMLElement;
   private rangeBarOpacity!: HTMLInputElement;
@@ -95,8 +106,9 @@ export class VisualBarTimerApp {
     this.bindDom();
     this.mountStaticIcons();
 
-    const loaded = await loadFullConfig();
+    const [loaded, displays] = await Promise.all([loadFullConfig(), getAvailableDisplays()]);
     this.desktop = loaded.desktop;
+    this.availableDisplays = displays;
     this.engine = new TimerEngine(loaded.timer);
 
     this.engine.subscribe((event) => {
@@ -131,6 +143,7 @@ export class VisualBarTimerApp {
     this.applyDesktopSettingsToDom();
     void applyAlwaysOnTop(this.desktop.alwaysOnTop);
     void applyBarPosition(this.desktop.barPosition);
+    void applyBarDisplay(this.desktop.barDisplayId);
     void applyBarThickness(this.desktop.barThickness);
     this.render();
 
@@ -221,6 +234,11 @@ export class VisualBarTimerApp {
         this.showControlPanel();
         return;
     }
+
+    if (command.startsWith('set-bar-display:')) {
+      const value = command.slice('set-bar-display:'.length);
+      this.setBarDisplay(parseBarDisplaySelectValue(value));
+    }
   }
 
   private bindDom(): void {
@@ -252,6 +270,7 @@ export class VisualBarTimerApp {
     this.optColorWhite = q('opt-color-white');
     this.optBarTop = q('opt-bar-top');
     this.optBarBottom = q('opt-bar-bottom');
+    this.selectBarDisplay = q('select-bar-display');
     this.rangeBarThickness = q('range-bar-thickness');
     this.valBarThickness = q('val-bar-thickness');
     this.rangeBarOpacity = q('range-bar-opacity');
@@ -319,6 +338,39 @@ export class VisualBarTimerApp {
     this.applyDesktopSettingsToDom();
     this.render();
     this.schedulePersist();
+  }
+
+  private setBarDisplay(displayId: number | null): void {
+    this.desktop.barDisplayId = displayId;
+    void applyBarDisplay(displayId);
+    this.renderDisplaySelectOptions();
+    this.render();
+    this.schedulePersist();
+  }
+
+  private renderDisplaySelectOptions(): void {
+    const options = buildBarDisplaySelectOptions(
+      this.availableDisplays,
+      this.desktop.barDisplayId,
+    );
+    const fragment = document.createDocumentFragment();
+    for (const item of options) {
+      const opt = document.createElement('option');
+      opt.value = item.value;
+      opt.textContent = item.label;
+      fragment.appendChild(opt);
+    }
+    this.selectBarDisplay.replaceChildren(fragment);
+
+    const targetValue =
+      this.desktop.barDisplayId === null
+        ? BAR_DISPLAY_PRIMARY_VALUE
+        : String(this.desktop.barDisplayId);
+    this.selectBarDisplay.value = targetValue;
+    const selectedOpt = this.selectBarDisplay.selectedOptions[0];
+    this.selectBarDisplay.title = selectedOpt
+      ? `バー表示先: ${selectedOpt.textContent}`
+      : 'バーを表示するディスプレイを選択';
   }
 
   private triggerStartStop(): void {
@@ -481,6 +533,10 @@ export class VisualBarTimerApp {
     this.optColorWhite.addEventListener('click', () => this.setBodyColor('white'));
     this.optBarTop.addEventListener('click', () => this.setBarPosition('top'));
     this.optBarBottom.addEventListener('click', () => this.setBarPosition('bottom'));
+    this.selectBarDisplay.addEventListener('change', () => {
+      const nextDisplayId = parseBarDisplaySelectValue(this.selectBarDisplay.value);
+      this.setBarDisplay(nextDisplayId);
+    });
 
     this.rangeBarThickness.addEventListener('input', () => {
       const px = Math.max(4, Math.min(32, Math.round(Number(this.rangeBarThickness.value))));
@@ -560,9 +616,19 @@ export class VisualBarTimerApp {
       this.handleCommand(command);
     });
 
+    // モニター接続・切断・解像度変更時にディスプレイ一覧を自動更新
+    subscribeDisplaysChanged((displays) => {
+      this.availableDisplays = displays;
+      this.renderDisplaySelectOptions();
+    });
+
     // キーボードショートカット
     window.addEventListener('keydown', (e) => {
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
+      if (
+        e.target instanceof HTMLInputElement ||
+        e.target instanceof HTMLTextAreaElement ||
+        e.target instanceof HTMLSelectElement
+      ) {
         return;
       }
 
@@ -664,6 +730,7 @@ export class VisualBarTimerApp {
     this.optColorWhite.classList.toggle('is-selected', this.desktop.bodyColor === 'white');
     this.optBarTop.classList.toggle('is-selected', this.desktop.barPosition === 'top');
     this.optBarBottom.classList.toggle('is-selected', this.desktop.barPosition === 'bottom');
+    this.renderDisplaySelectOptions();
 
     const barPx = Math.round(this.desktop.barThickness);
     this.rangeBarThickness.value = String(barPx);

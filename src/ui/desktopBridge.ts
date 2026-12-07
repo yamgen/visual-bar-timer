@@ -1,5 +1,12 @@
+import { sanitizeBarDisplayId } from '../core/displayUtils';
 import { DEFAULT_PERSISTED_TIMER_STATE } from '../core/timerEngine';
-import { BarPosition, DesktopSettings, FullAppConfig, OverlaySyncPayload } from '../core/types';
+import {
+  BarPosition,
+  DesktopSettings,
+  DisplayInfo,
+  FullAppConfig,
+  OverlaySyncPayload,
+} from '../core/types';
 
 interface WindowVbtDesktopApi {
   loadConfig: () => Promise<Partial<FullAppConfig> | null>;
@@ -7,6 +14,9 @@ interface WindowVbtDesktopApi {
   setAlwaysOnTop: (value: boolean) => Promise<boolean>;
   setBarPosition: (position: BarPosition) => Promise<BarPosition>;
   setBarThickness: (thickness: number) => Promise<number>;
+  getDisplays: () => Promise<DisplayInfo[]>;
+  setBarDisplay: (displayId: number | null) => Promise<number | null>;
+  onDisplaysChanged: (callback: (displays: DisplayInfo[]) => void) => () => void;
   startTimerDrag: () => void;
   moveTimerDrag: () => void;
   endTimerDrag: () => void;
@@ -39,6 +49,7 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   compactControls: false,
   autoHideControlOnStart: false,
   barPosition: 'top',
+  barDisplayId: null,
   barThickness: 10,
   barOpacity: 0.9,
   timerOpacity: 0.85,
@@ -60,6 +71,27 @@ function sanitizeBarThickness(val: unknown): number {
     return DEFAULT_DESKTOP_SETTINGS.barThickness;
   }
   return Math.max(4, Math.min(32, Math.round(val)));
+}
+
+function sanitizeDisplayList(raw: unknown): DisplayInfo[] {
+  if (!Array.isArray(raw)) return [];
+  const result: DisplayInfo[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const d = item as Record<string, unknown>;
+    const id = sanitizeBarDisplayId(d.id);
+    if (id === null) continue;
+    result.push({
+      id,
+      label: typeof d.label === 'string' ? d.label : '',
+      isPrimary: Boolean(d.isPrimary),
+      width: typeof d.width === 'number' && Number.isFinite(d.width) ? Math.round(d.width) : 0,
+      height: typeof d.height === 'number' && Number.isFinite(d.height) ? Math.round(d.height) : 0,
+      x: typeof d.x === 'number' && Number.isFinite(d.x) ? Math.round(d.x) : 0,
+      y: typeof d.y === 'number' && Number.isFinite(d.y) ? Math.round(d.y) : 0,
+    });
+  }
+  return result;
 }
 
 export function isElectronEnv(): boolean {
@@ -94,6 +126,7 @@ export async function loadFullConfig(): Promise<FullAppConfig> {
       ...DEFAULT_DESKTOP_SETTINGS,
       ...(rawDesktop ?? {}),
       barPosition: sanitizeBarPosition(rawDesktop?.barPosition),
+      barDisplayId: sanitizeBarDisplayId(rawDesktop?.barDisplayId),
       barThickness: sanitizeBarThickness(rawDesktop?.barThickness),
       barOpacity: sanitizeOpacity(rawDesktop?.barOpacity, DEFAULT_DESKTOP_SETTINGS.barOpacity),
       timerOpacity: sanitizeOpacity(
@@ -136,6 +169,45 @@ export async function applyBarThickness(thickness: number): Promise<void> {
   if (window.vbtDesktop) {
     await window.vbtDesktop.setBarThickness(thickness);
   }
+}
+
+export async function getAvailableDisplays(): Promise<DisplayInfo[]> {
+  if (window.vbtDesktop) {
+    try {
+      return sanitizeDisplayList(await window.vbtDesktop.getDisplays());
+    } catch {
+      return [];
+    }
+  }
+  if (typeof window !== 'undefined' && window.screen) {
+    return [
+      {
+        id: 0,
+        label: '現在の画面',
+        isPrimary: true,
+        width: Math.round(window.screen.width * (window.devicePixelRatio || 1)),
+        height: Math.round(window.screen.height * (window.devicePixelRatio || 1)),
+        x: 0,
+        y: 0,
+      },
+    ];
+  }
+  return [];
+}
+
+export async function applyBarDisplay(displayId: number | null): Promise<void> {
+  if (window.vbtDesktop) {
+    await window.vbtDesktop.setBarDisplay(displayId);
+  }
+}
+
+export function subscribeDisplaysChanged(handler: (displays: DisplayInfo[]) => void): () => void {
+  if (window.vbtDesktop) {
+    return window.vbtDesktop.onDisplaysChanged((raw) => {
+      handler(sanitizeDisplayList(raw));
+    });
+  }
+  return () => {};
 }
 
 export function startTimerWindowDrag(): void {

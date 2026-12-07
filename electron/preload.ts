@@ -6,6 +6,9 @@ export interface ElectronVbtApi {
   setAlwaysOnTop: (value: boolean) => Promise<boolean>;
   setBarPosition: (position: 'top' | 'bottom') => Promise<'top' | 'bottom'>;
   setBarThickness: (thickness: number) => Promise<number>;
+  getDisplays: () => Promise<unknown>;
+  setBarDisplay: (displayId: number | null) => Promise<number | null>;
+  onDisplaysChanged: (callback: (displays: unknown) => void) => () => void;
   startTimerDrag: () => void;
   moveTimerDrag: () => void;
   endTimerDrag: () => void;
@@ -30,6 +33,15 @@ const api: ElectronVbtApi = {
   setAlwaysOnTop: (value) => ipcRenderer.invoke('vbt:set-always-on-top', value),
   setBarPosition: (position) => ipcRenderer.invoke('vbt:set-bar-position', position),
   setBarThickness: (thickness) => ipcRenderer.invoke('vbt:set-bar-thickness', thickness),
+  getDisplays: () => ipcRenderer.invoke('vbt:get-displays'),
+  setBarDisplay: (displayId) => ipcRenderer.invoke('vbt:set-bar-display', displayId),
+  onDisplaysChanged: (callback) => {
+    const handler = (_event: Electron.IpcRendererEvent, displays: unknown) => {
+      callback(displays);
+    };
+    ipcRenderer.on('vbt:displays-changed', handler);
+    return () => ipcRenderer.removeListener('vbt:displays-changed', handler);
+  },
   startTimerDrag: () => ipcRenderer.send('vbt:timer-drag-start'),
   moveTimerDrag: () => ipcRenderer.send('vbt:timer-drag-move'),
   endTimerDrag: () => ipcRenderer.send('vbt:timer-drag-end'),

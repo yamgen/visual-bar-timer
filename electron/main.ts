@@ -6,7 +6,7 @@ const APP_USER_MODEL_ID = 'com.yamgen.visual-bar-timer-plus';
 
 // 設定・操作ウィンドウの標準サイズ
 const CONTROL_WIDTH = 560;
-const CONTROL_HEIGHT = 492;
+const CONTROL_HEIGHT = 520;
 
 // 画面上下バー（幅いっぱい × 4〜32px 可変。ウィンドウ自体は最大高さ固定の透過クリックスルー）
 const BAR_DEFAULT_HEIGHT = 10;
@@ -21,6 +21,16 @@ const TIMER_MARGIN_RIGHT = 14;
 const TIMER_MARGIN_BOTTOM = 12;
 
 type BarPosition = 'top' | 'bottom';
+
+interface DisplayInfo {
+  id: number;
+  label: string;
+  isPrimary: boolean;
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+}
 
 interface WindowBounds {
   x: number;
@@ -49,6 +59,7 @@ interface StoredConfig {
     compactControls?: boolean;
     autoHideControlOnStart?: boolean;
     barPosition?: BarPosition;
+    barDisplayId?: number | null;
     barThickness?: number;
     barOpacity?: number;
     timerOpacity?: number;
@@ -66,6 +77,7 @@ let tray: Tray | null = null;
 let isQuitting = false;
 let currentAlwaysOnTop = true;
 let currentBarPosition: BarPosition = 'top';
+let currentBarDisplayId: number | null = null;
 let currentBarThickness = BAR_DEFAULT_HEIGHT;
 let lastSyncPayload: unknown = null;
 let timerDragState: TimerDragState | null = null;
@@ -73,6 +85,56 @@ let timerDragState: TimerDragState | null = null;
 function sanitizeBarThickness(val: unknown): number {
   if (typeof val !== 'number' || !Number.isFinite(val)) return BAR_DEFAULT_HEIGHT;
   return Math.max(BAR_MIN_HEIGHT, Math.min(BAR_MAX_HEIGHT, Math.round(val)));
+}
+
+function sanitizeBarDisplayId(val: unknown): number | null {
+  if (typeof val !== 'number' || !Number.isSafeInteger(val)) return null;
+  return val;
+}
+
+function getDisplayInfos(): DisplayInfo[] {
+  const primaryId = screen.getPrimaryDisplay().id;
+  return screen
+    .getAllDisplays()
+    .map((d) => {
+      const scale = Number.isFinite(d.scaleFactor) && d.scaleFactor > 0 ? d.scaleFactor : 1;
+      return {
+        id: d.id,
+        label: typeof d.label === 'string' ? d.label.trim() : '',
+        isPrimary: d.id === primaryId,
+        width: Math.round(d.bounds.width * scale),
+        height: Math.round(d.bounds.height * scale),
+        x: Math.round(d.bounds.x),
+        y: Math.round(d.bounds.y),
+      };
+    })
+    .sort((a, b) => {
+      if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1;
+      if (a.x !== b.x) return a.x - b.x;
+      if (a.y !== b.y) return a.y - b.y;
+      return a.id - b.id;
+    });
+}
+
+function formatTrayDisplayLabel(display: DisplayInfo, index: number): string {
+  const num = index + 1;
+  const metaParts: string[] = [];
+  if (display.width > 0 && display.height > 0) {
+    metaParts.push(`${display.width}×${display.height}`);
+  }
+  if (display.isPrimary) {
+    metaParts.push('メイン');
+  }
+  const meta = metaParts.length > 0 ? ` (${metaParts.join('・')})` : '';
+  return display.label ? `${num}: ${display.label}${meta}` : `ディスプレイ ${num}${meta}`;
+}
+
+function resolveBarDisplay(displayId: number | null = currentBarDisplayId): Electron.Display {
+  if (displayId !== null) {
+    const matched = screen.getAllDisplays().find((d) => d.id === displayId);
+    if (matched) return matched;
+  }
+  return screen.getPrimaryDisplay();
 }
 
 function getConfigPath(): string {
@@ -148,8 +210,11 @@ function clampControlPosition(bounds?: WindowBounds): WindowBounds {
   };
 }
 
-function getBarBounds(position: BarPosition = currentBarPosition): WindowBounds {
-  const wa = screen.getPrimaryDisplay().workArea;
+function getBarBounds(
+  position: BarPosition = currentBarPosition,
+  displayId: number | null = currentBarDisplayId,
+): WindowBounds {
+  const wa = resolveBarDisplay(displayId).workArea;
   return {
     x: wa.x,
     y: position === 'bottom' ? wa.y + wa.height - BAR_WINDOW_HEIGHT : wa.y,
@@ -260,18 +325,36 @@ function applyAlwaysOnTopToAll(flag: boolean): void {
 
 function syncBarWindowBounds(): void {
   if (!barWindow || barWindow.isDestroyed()) return;
-  const nextBounds = getBarBounds(currentBarPosition);
+  const nextBounds = getBarBounds(currentBarPosition, currentBarDisplayId);
   // Windows の透過ウィンドウで setResizable(true) を呼ぶと
   // WS_THICKFRAME 変更によりネイティブ枠・タイトルバーが露出する不具合があるため、
-  // resizable は一切変更せず setBounds のみで位置と幅を更新する
+  // resizable は一切変更せず setBounds のみで位置と幅を更新する。
+  // また、異なるDPI倍率のディスプレイ間を移動した際に幅が旧DPI基準でずれる
+  // Electron/Windows の既知挙動を防ぐため、適用後チェックして必要時のみ再適用する。
   barWindow.setMinimumSize(1, BAR_WINDOW_HEIGHT);
   barWindow.setBounds(nextBounds, false);
+  const applied = barWindow.getBounds();
+  if (
+    applied.x !== nextBounds.x ||
+    applied.y !== nextBounds.y ||
+    applied.width !== nextBounds.width ||
+    applied.height !== nextBounds.height
+  ) {
+    barWindow.setBounds(nextBounds, false);
+  }
 }
 
 function applyBarPosition(position: BarPosition): void {
   currentBarPosition = position === 'bottom' ? 'bottom' : 'top';
   syncBarWindowBounds();
   updateTrayMenu();
+}
+
+function applyBarDisplay(displayId: number | null): number | null {
+  currentBarDisplayId = sanitizeBarDisplayId(displayId);
+  syncBarWindowBounds();
+  updateTrayMenu();
+  return currentBarDisplayId;
 }
 
 function applyBarThickness(thickness: number): void {
@@ -300,6 +383,14 @@ function repositionOverlayWindows(): void {
   }
 }
 
+function handleDisplaysChanged(): void {
+  repositionOverlayWindows();
+  if (controlWindow && !controlWindow.isDestroyed()) {
+    controlWindow.webContents.send('vbt:displays-changed', getDisplayInfos());
+  }
+  updateTrayMenu();
+}
+
 function resetTimerWindowPosition(): void {
   persistTimerPosition(undefined);
   if (timerWindow && !timerWindow.isDestroyed()) {
@@ -316,6 +407,25 @@ function buildContextMenu(): Menu {
   const controlVisible = Boolean(
     controlWindow && !controlWindow.isDestroyed() && controlWindow.isVisible(),
   );
+  const displays = getDisplayInfos();
+  const displaySubmenu: Electron.MenuItemConstructorOptions[] = [
+    {
+      label: 'プライマリ (自動)',
+      type: 'radio',
+      checked: currentBarDisplayId === null,
+      click: () => sendControlCommand('set-bar-display:primary'),
+    },
+    { type: 'separator' },
+    ...displays.map(
+      (display, index): Electron.MenuItemConstructorOptions => ({
+        label: formatTrayDisplayLabel(display, index),
+        type: 'radio',
+        checked: currentBarDisplayId === display.id,
+        click: () => sendControlCommand(`set-bar-display:${display.id}`),
+      }),
+    ),
+  ];
+
   return Menu.buildFromTemplate([
     {
       label: controlVisible ? '設定・操作画面を隠す' : '設定・操作画面を開く',
@@ -360,6 +470,10 @@ function buildContextMenu(): Menu {
     {
       label: currentBarPosition === 'top' ? 'バーを画面下部に移動' : 'バーを画面上部に移動',
       click: () => sendControlCommand('toggle-bar-position'),
+    },
+    {
+      label: 'バーの表示ディスプレイ',
+      submenu: displaySubmenu,
     },
     {
       label: '時間表示を右下に戻す',
@@ -443,7 +557,7 @@ function createBarWindow(): void {
 
   barWindow.removeMenu();
   barWindow.setMenuBarVisibility(false);
-  barWindow.setBounds(bounds, false);
+  syncBarWindowBounds();
   barWindow.setIgnoreMouseEvents(true);
   if (currentAlwaysOnTop) {
     barWindow.setAlwaysOnTop(true, 'screen-saver');
@@ -535,6 +649,7 @@ function createControlWindow(): void {
   const bounds = clampControlPosition(stored.desktop?.windowBounds);
   currentAlwaysOnTop = stored.desktop?.alwaysOnTop ?? true;
   currentBarPosition = stored.desktop?.barPosition === 'bottom' ? 'bottom' : 'top';
+  currentBarDisplayId = sanitizeBarDisplayId(stored.desktop?.barDisplayId);
   currentBarThickness = sanitizeBarThickness(stored.desktop?.barThickness);
 
   const iconPath = getAssetPath(process.platform === 'win32' ? 'icon.ico' : 'icon.png');
@@ -649,6 +764,14 @@ function registerIpcHandlers(): void {
   ipcMain.handle('vbt:set-bar-thickness', (_event, thickness: number) => {
     applyBarThickness(thickness);
     return currentBarThickness;
+  });
+
+  ipcMain.handle('vbt:get-displays', () => {
+    return getDisplayInfos();
+  });
+
+  ipcMain.handle('vbt:set-bar-display', (_event, displayId: number | null) => {
+    return applyBarDisplay(displayId);
   });
 
   ipcMain.on('vbt:timer-drag-start', () => {
@@ -800,9 +923,9 @@ if (!gotSingleInstanceLock) {
     createTimerWindow();
     createTray();
 
-    screen.on('display-metrics-changed', repositionOverlayWindows);
-    screen.on('display-added', repositionOverlayWindows);
-    screen.on('display-removed', repositionOverlayWindows);
+    screen.on('display-metrics-changed', handleDisplaysChanged);
+    screen.on('display-added', handleDisplaysChanged);
+    screen.on('display-removed', handleDisplaysChanged);
   });
 
   app.on('window-all-closed', () => {
