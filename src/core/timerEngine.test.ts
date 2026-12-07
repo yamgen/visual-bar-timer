@@ -224,6 +224,132 @@ describe('TimerEngine - 通常計測モード', () => {
     expect(engine.getSnapshot().displayMinutes).toBe(0);
     expect(engine.getSnapshot().displaySeconds).toBe(0);
   });
+
+  it('カウントダウン一時停止中のリセットで00M00Sではなく元の設定時間に戻り、再度のリセットまたはオールリセットで00M00Sに戻る', () => {
+    const clock = new FakeClock();
+    const engine = new TimerEngine({ volume: 'high', halfNotifyEnabled: true }, clock);
+    const events: EngineEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    // 5分 (300秒) 設定してスタート → 3分経過（計測半分通知発火済み）→ 一時停止
+    engine.setNormalTimeDirectly(5 * 60);
+    engine.pressStartStop();
+    clock.advance(180_000);
+    engine.tick();
+    expect(engine.getSnapshot().displayMinutes).toBe(2);
+    expect(engine.getSnapshot().displaySeconds).toBe(0);
+    expect(events.filter((e) => e.type === 'half-notify')).toHaveLength(1);
+
+    engine.pressStartStop(); // 一時停止
+    expect(engine.getSnapshot().state).toBe('normal-countdown-pause');
+
+    // リセット（短押し）→ 元の設定時間 (05M00S) に戻る
+    expect(engine.pressReset()).toBe(true);
+    const afterReset = engine.getSnapshot();
+    expect(afterReset.state).toBe('normal-set');
+    expect(afterReset.displayMinutes).toBe(5);
+    expect(afterReset.displaySeconds).toBe(0);
+    expect(afterReset.litBars).toBe(20);
+    expect(afterReset.barProgress).toBe(1);
+    expect(afterReset.remainingMs).toBe(5 * 60 * 1000);
+
+    // そのまま再スタートすると最初からカウントダウンされ、半分通知も再発火する
+    engine.pressStartStop();
+    clock.advance(150_000);
+    engine.tick();
+    expect(engine.getSnapshot().displayMinutes).toBe(2);
+    expect(engine.getSnapshot().displaySeconds).toBe(30);
+    expect(events.filter((e) => e.type === 'half-notify')).toHaveLength(2);
+
+    // 一時停止 → オールリセット（長押し）→ 一気に 00M00S へ戻る
+    engine.pressStartStop();
+    expect(engine.pressAllReset()).toBe(true);
+    expect(engine.getSnapshot().state).toBe('normal-idle');
+    expect(engine.getSnapshot().displayMinutes).toBe(0);
+    expect(engine.getSnapshot().displaySeconds).toBe(0);
+    expect(engine.getSnapshot().litBars).toBe(0);
+
+    // 待機画面 (normal-set) でリセット（短押し）すると 00M00S へ戻る
+    engine.setNormalTimeDirectly(3 * 60);
+    expect(engine.getSnapshot().state).toBe('normal-set');
+    expect(engine.pressReset()).toBe(true);
+    expect(engine.getSnapshot().state).toBe('normal-idle');
+    expect(engine.getSnapshot().displayMinutes).toBe(0);
+  });
+
+  it('カウントダウン完了アラーム中のリセットでもアラーム停止して元の設定時間に戻り、カウントアップ一時停止中のリセットは00M00Sに戻る', () => {
+    const clock = new FakeClock();
+    const engine = new TimerEngine({ volume: 'high' }, clock);
+    const events: EngineEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    // カウントダウン完了アラーム中にリセット → 元の設定時間 (01M00S) へ戻る
+    engine.setNormalTimeDirectly(60);
+    engine.pressStartStop();
+    clock.advance(60_000);
+    engine.tick();
+    expect(engine.getSnapshot().state).toBe('normal-alarm-cd');
+
+    expect(engine.pressReset()).toBe(true);
+    expect(events.some((e) => e.type === 'alarm-stop')).toBe(true);
+    expect(engine.getSnapshot().state).toBe('normal-set');
+    expect(engine.getSnapshot().displayMinutes).toBe(1);
+    expect(engine.getSnapshot().displaySeconds).toBe(0);
+    expect(engine.getSnapshot().litBars).toBe(20);
+
+    // 待機画面からクリアしてカウントアップ開始 → 一時停止 → リセットで 00M00S へ戻る
+    engine.pressReset();
+    expect(engine.getSnapshot().state).toBe('normal-idle');
+    engine.pressStartStop();
+    clock.advance(25_000);
+    engine.tick();
+    engine.pressStartStop();
+    expect(engine.getSnapshot().state).toBe('normal-countup-pause');
+
+    expect(engine.pressReset()).toBe(true);
+    expect(engine.getSnapshot().state).toBe('normal-idle');
+    expect(engine.getSnapshot().displayMinutes).toBe(0);
+    expect(engine.getSnapshot().displaySeconds).toBe(0);
+  });
+
+  it('計測中（一時停止前）でも直接リセットでカウントダウンは元の設定時間へ、カウントアップは00M00Sへ戻る', () => {
+    const clock = new FakeClock();
+    const engine = new TimerEngine({ volume: 'high', halfNotifyEnabled: true }, clock);
+
+    // 通常カウントダウン計測中に直接リセット → 元の設定時間 (10M00S) で停止状態に戻る
+    engine.setNormalTimeDirectly(10 * 60);
+    engine.pressStartStop();
+    clock.advance(120_000);
+    engine.tick();
+    expect(engine.getSnapshot().state).toBe('normal-countdown-run');
+    expect(engine.getSnapshot().displayMinutes).toBe(8);
+
+    expect(engine.pressReset()).toBe(true);
+    const snap = engine.getSnapshot();
+    expect(snap.state).toBe('normal-set');
+    expect(snap.isRunning).toBe(false);
+    expect(snap.displayMinutes).toBe(10);
+    expect(snap.displaySeconds).toBe(0);
+    expect(snap.litBars).toBe(20);
+    expect(snap.barProgress).toBe(1);
+
+    // 通常カウントダウン計測中に直接オールリセット → 00M00S に戻る
+    engine.pressStartStop();
+    clock.advance(30_000);
+    engine.tick();
+    expect(engine.pressAllReset()).toBe(true);
+    expect(engine.getSnapshot().state).toBe('normal-idle');
+    expect(engine.getSnapshot().displayMinutes).toBe(0);
+
+    // カウントアップ計測中に直接リセット → 00M00S に戻る
+    engine.pressStartStop();
+    clock.advance(45_000);
+    engine.tick();
+    expect(engine.getSnapshot().state).toBe('normal-countup-run');
+    expect(engine.pressReset()).toBe(true);
+    expect(engine.getSnapshot().state).toBe('normal-idle');
+    expect(engine.getSnapshot().displaySeconds).toBe(0);
+  });
 });
 
 describe('TimerEngine - リピート計測モード', () => {
@@ -372,6 +498,57 @@ describe('TimerEngine - リピート計測モード', () => {
     engine.pressAllReset();
     expect(engine.getSnapshot().state).toBe('repeat-init');
     expect(engine.getSnapshot().displayMinutes).toBe(0);
+    expect(engine.getSnapshot().displaySeconds).toBe(0);
+  });
+
+  it('リピート計測中（作業中・休憩中・切替アラーム中）でも直接リセットで設定確定画面へ戻る', () => {
+    const clock = new FakeClock();
+    const engine = new TimerEngine({ volume: 'high' }, clock);
+    const events: EngineEvent[] = [];
+    engine.subscribe((e) => events.push(e));
+
+    engine.applyRepeatPreset(20, 10, 3);
+
+    // 作業中に直接リセット → 設定確定画面 (repeat-ready: 作業20秒 ×3)
+    engine.pressStartStop();
+    clock.advance(8_000);
+    engine.tick();
+    expect(engine.getSnapshot().state).toBe('repeat-work-run');
+    expect(engine.pressReset()).toBe(true);
+    expect(engine.getSnapshot().state).toBe('repeat-ready');
+    expect(engine.getSnapshot().displaySeconds).toBe(20);
+    expect(engine.getSnapshot().displayRepeatCount).toBe(3);
+
+    // 切替アラーム中に直接リセット → アラーム停止して設定確定画面へ
+    engine.pressStartStop();
+    clock.advance(20_000);
+    engine.tick();
+    expect(engine.getSnapshot().state).toBe('repeat-phase-alarm');
+    expect(engine.pressReset()).toBe(true);
+    expect(events.some((e) => e.type === 'alarm-stop')).toBe(true);
+    expect(engine.getSnapshot().state).toBe('repeat-ready');
+    expect(engine.getSnapshot().displayRepeatCount).toBe(3);
+
+    // 休憩中に直接リセット → 設定確定画面へ
+    engine.pressStartStop();
+    clock.advance(20_000);
+    engine.tick();
+    clock.advance(ALARM_PHASE_SWITCH_MS);
+    engine.tick();
+    expect(engine.getSnapshot().state).toBe('repeat-break-run');
+    clock.advance(4_000);
+    engine.tick();
+    expect(engine.pressReset()).toBe(true);
+    expect(engine.getSnapshot().state).toBe('repeat-ready');
+    expect(engine.getSnapshot().repeatIcon).toBe('work');
+    expect(engine.getSnapshot().displayRepeatCount).toBe(3);
+
+    // 作業中に直接オールリセット → 初期画面 (repeat-init: 00M00S)
+    engine.pressStartStop();
+    clock.advance(5_000);
+    engine.tick();
+    expect(engine.pressAllReset()).toBe(true);
+    expect(engine.getSnapshot().state).toBe('repeat-init');
     expect(engine.getSnapshot().displaySeconds).toBe(0);
   });
 

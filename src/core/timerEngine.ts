@@ -500,13 +500,14 @@ export class TimerEngine {
 
   /**
    * リセットボタン短押し
-   * - 通常モード: 初期画面 (00M00S) へ戻る
-   * - リピートモード: 1つ前の操作画面に戻る
+   * - 通常モード: カウントダウン計測中・一時停止中・完了アラーム中は設定時間の最初（待機画面）へ戻る。
+   *   待機画面（時間設定済み）やカウントアップ計測中・一時停止中・上限アラーム中は初期画面 (00M00S) へ戻る。
+   * - リピートモード: 1つ前の操作画面に戻る（計測中・一時停止中・アラーム中は設定確定画面へ戻る）
    */
   public pressReset(): boolean {
     switch (this.state) {
       case 'normal-set':
-      case 'normal-countdown-pause':
+      case 'normal-countup-run':
       case 'normal-countup-pause': {
         this.normalSetSeconds = 0;
         this.accumulatedElapsedMs = 0;
@@ -517,7 +518,26 @@ export class TimerEngine {
         return true;
       }
 
-      case 'normal-alarm-cd':
+      case 'normal-countdown-run':
+      case 'normal-countdown-pause': {
+        this.accumulatedElapsedMs = 0;
+        this.halfNotified = false;
+        this.dialUnit = 'minutes';
+        this.state = this.normalSetSeconds > 0 ? 'normal-set' : 'normal-idle';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
+      case 'normal-alarm-cd': {
+        this.emit({ type: 'alarm-stop' });
+        this.accumulatedElapsedMs = 0;
+        this.halfNotified = false;
+        this.dialUnit = 'minutes';
+        this.state = this.normalSetSeconds > 0 ? 'normal-set' : 'normal-idle';
+        this.emit({ type: 'button-beep' });
+        return true;
+      }
+
       case 'normal-alarm-cu': {
         this.emit({ type: 'alarm-stop' });
         this.normalSetSeconds = 0;
@@ -561,8 +581,10 @@ export class TimerEngine {
         return true;
       }
 
+      case 'repeat-work-run':
+      case 'repeat-break-run':
       case 'repeat-pause': {
-        // 計測一時停止中 → 計測直前の設定確定画面に戻る
+        // 計測中・一時停止中 → 計測直前の設定確定画面に戻る
         this.state = 'repeat-ready';
         this.remainingRepeatCount = this.repeatCount;
         this.activeRepeatPhase = 'work';
@@ -572,6 +594,7 @@ export class TimerEngine {
         return true;
       }
 
+      case 'repeat-phase-alarm':
       case 'repeat-done-alarm': {
         this.emit({ type: 'alarm-stop' });
         this.state = 'repeat-ready';
@@ -595,9 +618,6 @@ export class TimerEngine {
    */
   public pressAllReset(): boolean {
     if (this.mode === 'normal') {
-      if (this.state === 'normal-countdown-run' || this.state === 'normal-countup-run') {
-        return false;
-      }
       if (this.state === 'normal-alarm-cd' || this.state === 'normal-alarm-cu') {
         this.emit({ type: 'alarm-stop' });
       }
@@ -610,15 +630,7 @@ export class TimerEngine {
       return true;
     }
 
-    // リピートモードの計測中以外でオールリセット
-    if (
-      this.state === 'repeat-work-run' ||
-      this.state === 'repeat-break-run' ||
-      this.state === 'repeat-phase-alarm'
-    ) {
-      return false;
-    }
-    if (this.state === 'repeat-done-alarm') {
+    if (this.state === 'repeat-phase-alarm' || this.state === 'repeat-done-alarm') {
       this.emit({ type: 'alarm-stop' });
     }
     this.repeatWorkSeconds = 0;
