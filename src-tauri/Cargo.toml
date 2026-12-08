@@ -1,6 +1,6 @@
 [package]
 name = "visual-bar-timer-plus"
-version = "2.2.2-beta.1"
+version = "2.2.2-beta.2"
 description = "Visual Bar Timer Plus (VBT20) - Native Win32 Overlay + On-Demand Tauri Settings"
 authors = ["yamgen"]
 edition = "2021"

@@ -1,6 +1,6 @@
 {
   "name": "visual-bar-timer-plus",
-  "version": "2.2.2-beta.1",
+  "version": "2.2.2-beta.2",
   "description": "キングジム「ビジュアルバータイマー プラス (VBT20)」を再現したWindows向けデスクトップタイマー（Tauri + Win32ネイティブ描画版）",
   "author": "yamgen",
   "license": "MIT",
