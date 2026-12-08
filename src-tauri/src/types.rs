@@ -13,8 +13,8 @@ pub const BAR_DEFAULT_THICKNESS: u32 = 10;
 pub const BAR_MIN_THICKNESS: u32 = 4;
 pub const BAR_MAX_THICKNESS: u32 = 32;
 
-pub const CONTROL_WIDTH: i32 = 560;
-pub const CONTROL_HEIGHT: i32 = 520;
+pub const CONTROL_WIDTH: i32 = 600;
+pub const CONTROL_HEIGHT: i32 = 550;
 pub const TIMER_WIDTH: i32 = 220;
 pub const TIMER_HEIGHT: i32 = 50;
 pub const TIMER_MARGIN_RIGHT: i32 = 14;
