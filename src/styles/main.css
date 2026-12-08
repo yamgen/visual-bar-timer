@@ -617,6 +617,10 @@ body[data-view='preview'] .vbt-corner-pill {
   background: rgba(56, 189, 248, 0.25);
 }
 
+.vbt-corner-btn.is-reset:hover {
+  background: rgba(248, 113, 113, 0.28);
+}
+
 .vbt-corner-btn:active {
   transform: scale(0.94);
 }

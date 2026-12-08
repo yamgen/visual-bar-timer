@@ -56,6 +56,7 @@ export class TopBarOverlayView {
 
 export interface CornerTimerCallbacks {
   onStartStop: () => void;
+  onReset?: () => void;
   onOpenSettings: () => void;
   onContextMenu: () => void;
 }
@@ -156,6 +157,17 @@ export class CornerTimerOverlayView {
       callbacks.onStartStop();
     });
 
+    const btnReset = document.createElement('button');
+    btnReset.type = 'button';
+    btnReset.className = 'vbt-corner-btn is-reset';
+    btnReset.title = 'リセット';
+    btnReset.setAttribute('aria-label', 'リセット');
+    btnReset.innerHTML = LCD_ICONS.reset;
+    btnReset.addEventListener('click', (e) => {
+      e.stopPropagation();
+      callbacks.onReset?.();
+    });
+
     const btnSettings = document.createElement('button');
     btnSettings.type = 'button';
     btnSettings.className = 'vbt-corner-btn is-settings';
@@ -167,7 +179,7 @@ export class CornerTimerOverlayView {
       callbacks.onOpenSettings();
     });
 
-    actions.append(btnToggle, btnSettings);
+    actions.append(btnToggle, btnReset, btnSettings);
 
     pill.append(accentBar, mainCol, actions);
     pill.addEventListener('dblclick', (e) => {

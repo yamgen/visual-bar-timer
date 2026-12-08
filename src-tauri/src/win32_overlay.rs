@@ -54,11 +54,12 @@ mod imp {
         SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenuEx,
         TranslateMessage, UpdateLayeredWindow, CS_DBLCLKS, HWND_NOTOPMOST, HWND_TOPMOST,
         IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDI_APPLICATION, MF_CHECKED, MF_POPUP, MF_SEPARATOR,
-        MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-        TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_DISPLAYCHANGE,
-        WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+        SW_SHOWNOACTIVATE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP,
+        WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+        WS_POPUP,
     };
 
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -78,6 +79,7 @@ mod imp {
     const ANIM_TIMER_ID: usize = 101;
     const NOTIFY_ICON_ID: u32 = 9001;
     const NOTIFY_CLEANUP_TIMER_ID: usize = 102;
+    const TOPMOST_REASSERT_TIMER_ID: usize = 103;
 
     const MENU_TOGGLE_CONTROL: u32 = 1001;
     const MENU_START_STOP: u32 = 1002;
@@ -809,11 +811,14 @@ mod imp {
                 let prev_ontop = self.desktop.always_on_top;
                 let prev_display = self.desktop.bar_display_id;
                 let prev_pos = self.desktop.bar_position;
+                let prev_alarming = self.snapshot.is_alarming;
                 self.snapshot = upd.snapshot;
                 self.desktop = upd.desktop;
                 self.control_visible = upd.control_visible;
 
-                if prev_ontop != self.desktop.always_on_top {
+                if prev_ontop != self.desktop.always_on_top
+                    || (self.desktop.always_on_top && prev_alarming != self.snapshot.is_alarming)
+                {
                     self.apply_z_order();
                 }
 
@@ -830,10 +835,21 @@ mod imp {
                 self.timer_dpi_scale = scale;
                 self.desktop.timer_position = None;
                 self.redraw_timer();
+                if self.desktop.always_on_top {
+                    self.apply_z_order();
+                }
             }
 
             if let Some((title, body)) = notify_msg {
                 self.show_balloon_notification(&title, &body);
+                // Windows Shell が通知表示時にタスクバー (Shell_TrayWnd) を最前面へ引き上げるため、
+                // 通知直後と 400ms 後のワンショットでのみ TOPMOST を再適用する（常時ポーリングなし・負荷ゼロ）
+                if self.desktop.always_on_top {
+                    self.apply_z_order();
+                    unsafe {
+                        SetTimer(self.bar_hwnd, TOPMOST_REASSERT_TIMER_ID, 400, None);
+                    }
+                }
             }
 
             if show_menu {
@@ -882,6 +898,18 @@ mod imp {
                     STATE.with(|cell| {
                         if let Some(st) = cell.borrow_mut().as_mut() {
                             st.cleanup_notify_icon();
+                            if st.desktop.always_on_top {
+                                st.apply_z_order();
+                            }
+                        }
+                    });
+                } else if wparam == TOPMOST_REASSERT_TIMER_ID {
+                    KillTimer(hwnd, TOPMOST_REASSERT_TIMER_ID);
+                    STATE.with(|cell| {
+                        if let Some(st) = cell.borrow().as_ref() {
+                            if st.desktop.always_on_top {
+                                st.apply_z_order();
+                            }
                         }
                     });
                 }
@@ -937,7 +965,9 @@ mod imp {
                     IDC_SIZEALL
                 } else {
                     match hover.0 {
-                        CornerHoverTarget::ToggleBtn | CornerHoverTarget::SettingsBtn => IDC_HAND,
+                        CornerHoverTarget::ToggleBtn
+                        | CornerHoverTarget::ResetBtn
+                        | CornerHoverTarget::SettingsBtn => IDC_HAND,
                         CornerHoverTarget::Pill => IDC_ARROW,
                         CornerHoverTarget::None => IDC_ARROW,
                     }
@@ -995,7 +1025,7 @@ mod imp {
                                         ny,
                                         0,
                                         0,
-                                        SWP_NOSIZE | SWP_NOACTIVATE,
+                                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
                                     );
                                 }
                             }
@@ -1060,6 +1090,9 @@ mod imp {
                                 let pos = st.timer_pos;
                                 st.desktop.timer_position = Some(pos);
                                 st.redraw_timer();
+                                if st.desktop.always_on_top {
+                                    st.apply_z_order();
+                                }
                                 (st.on_event)(OverlayCallback::TimerPositionSaved(pos));
                             } else {
                                 let lx = cx / st.timer_dpi_scale;
@@ -1070,6 +1103,11 @@ mod imp {
                                         CornerHoverTarget::ToggleBtn => {
                                             (st.on_event)(OverlayCallback::Command(
                                                 "start-stop".into(),
+                                            ));
+                                        }
+                                        CornerHoverTarget::ResetBtn => {
+                                            (st.on_event)(OverlayCallback::Command(
+                                                "reset".into(),
                                             ));
                                         }
                                         CornerHoverTarget::SettingsBtn => {

@@ -31,6 +31,7 @@ async function bootstrap(): Promise<void> {
   const cornerView = cornerContainer
     ? new CornerTimerOverlayView(cornerContainer, {
         onStartStop: () => appRef?.handleCommand('start-stop'),
+        onReset: () => appRef?.handleCommand('reset'),
         onOpenSettings: () => appRef?.showControlPanel(),
         onContextMenu: () => appRef?.showControlPanel(),
       })

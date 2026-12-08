@@ -77,6 +77,11 @@ export const LCD_ICONS = {
     <rect x="5.5" y="5.5" width="13" height="13" rx="2"/>
   </svg>`,
 
+  reset: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"/>
+    <path d="M3 3v5h5"/>
+  </svg>`,
+
   power: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M12 2.5v8.5"/>
     <path d="M17.66 6.34a8 8 0 1 1-11.32 0"/>

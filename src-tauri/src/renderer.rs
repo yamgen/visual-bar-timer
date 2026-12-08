@@ -8,14 +8,16 @@ use crate::types::{
     BarDirection, BarPosition, BodyColor, RepeatPhase, TimerSnapshot, TIMER_HEIGHT, TIMER_WIDTH,
 };
 
-pub const BTN_TOGGLE_RECT: (f32, f32, f32, f32) = (148.0, 11.0, 28.0, 28.0);
-pub const BTN_SETTINGS_RECT: (f32, f32, f32, f32) = (180.0, 11.0, 28.0, 28.0);
+pub const BTN_TOGGLE_RECT: (f32, f32, f32, f32) = (118.0, 11.0, 28.0, 28.0);
+pub const BTN_RESET_RECT: (f32, f32, f32, f32) = (150.0, 11.0, 28.0, 28.0);
+pub const BTN_SETTINGS_RECT: (f32, f32, f32, f32) = (182.0, 11.0, 28.0, 28.0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CornerHoverTarget {
     None,
     Pill,
     ToggleBtn,
+    ResetBtn,
     SettingsBtn,
 }
 
@@ -48,6 +50,9 @@ pub fn hit_test_corner_logical(lx: f32, ly: f32) -> CornerHoverTarget {
     }
     if point_in_rect(lx, ly, BTN_TOGGLE_RECT) {
         return CornerHoverTarget::ToggleBtn;
+    }
+    if point_in_rect(lx, ly, BTN_RESET_RECT) {
+        return CornerHoverTarget::ResetBtn;
     }
     if point_in_rect(lx, ly, BTN_SETTINGS_RECT) {
         return CornerHoverTarget::SettingsBtn;
@@ -613,6 +618,48 @@ fn draw_stop_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, color: Color, dpi: f32)
     }
 }
 
+fn draw_reset_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, color: Color, dpi: f32) {
+    let s = (13.5 / 24.0) * dpi;
+    let xf = Transform::from_row(s, 0.0, 0.0, s, (cx - 6.75) * dpi, (cy - 6.75) * dpi);
+
+    // Counter-clockwise ~280-degree circular arc centered at (12, 12), r = 7.8
+    let mut pb = PathBuilder::new();
+    let r = 7.8f32;
+    let start_ang = -2.48f32; // upper-left (~10:30)
+    let end_ang = 2.42f32;    // lower-left (~7:30)
+    let steps = 20;
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let ang = start_ang + (end_ang - start_ang) * t;
+        let x = 12.0 + r * ang.cos();
+        let y = 12.0 + r * ang.sin();
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    // Arrowhead at start of arc (pointing counter-clockwise)
+    let ax = 12.0 + r * start_ang.cos();
+    let ay = 12.0 + r * start_ang.sin();
+    pb.move_to(ax - 0.3, ay - 4.4);
+    pb.line_to(ax - 0.3, ay + 0.3);
+    pb.line_to(ax + 4.4, ay + 0.3);
+
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color(color);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: 2.35,
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, xf, None);
+    }
+}
+
 fn draw_settings_icon(pixmap: &mut Pixmap, cx: f32, cy: f32, color: Color, dpi: f32) {
     let xf = Transform::from_scale(dpi, dpi);
     let mut paint = Paint::default();
@@ -803,9 +850,9 @@ pub fn render_timer_pixmap(scale: f32, state: &CornerRenderState) -> Option<Pixm
         draw_mute_icon(&mut pixmap, 196.0, 27.5, 11.5, mute_color, dpi);
     }
 
-    // 5. Hover quick-action buttons (Play/Pause/Stop + Settings)
+    // 5. Hover quick-action buttons (Play/Pause/Stop + Reset + Settings)
     if is_hovered {
-        let fade_x = 128.0;
+        let fade_x = 96.0;
         let fade_w = (TIMER_WIDTH as f32) - fade_x - 1.5;
         let hover_bg_solid = if is_white {
             rgba(248, 250, 253, 0.96)
@@ -822,7 +869,7 @@ pub fn render_timer_pixmap(scale: f32, state: &CornerRenderState) -> Option<Pixm
             Point::from_xy(fade_x + fade_w, 0.0),
             vec![
                 GradientStop::new(0.0, hover_bg_clear),
-                GradientStop::new(0.28, hover_bg_solid),
+                GradientStop::new(0.24, hover_bg_solid),
                 GradientStop::new(1.0, hover_bg_solid),
             ],
             SpreadMode::Pad,
@@ -835,6 +882,17 @@ pub fn render_timer_pixmap(scale: f32, state: &CornerRenderState) -> Option<Pixm
                 pixmap.fill_path(&fade_path, &paint, FillRule::Winding, xf, None);
             }
         }
+
+        let neutral_fg = if is_white {
+            rgba(17, 24, 39, 1.0)
+        } else {
+            rgba(245, 248, 252, 1.0)
+        };
+        let neutral_bg = if is_white {
+            rgba(15, 23, 42, 0.08)
+        } else {
+            rgba(255, 255, 255, 0.11)
+        };
 
         // Toggle button
         let (tx, ty, tw, th) = BTN_TOGGLE_RECT;
@@ -852,17 +910,9 @@ pub fn render_timer_pixmap(scale: f32, state: &CornerRenderState) -> Option<Pixm
                 rgba(255, 255, 255, 1.0),
             )
         } else if toggle_hovered {
-            (
-                rgba(56, 189, 248, 0.28),
-                border_color,
-                if is_white { rgba(17, 24, 39, 1.0) } else { rgba(245, 248, 252, 1.0) },
-            )
+            (rgba(56, 189, 248, 0.28), border_color, neutral_fg)
         } else {
-            (
-                if is_white { rgba(15, 23, 42, 0.08) } else { rgba(255, 255, 255, 0.11) },
-                border_color,
-                if is_white { rgba(17, 24, 39, 1.0) } else { rgba(245, 248, 252, 1.0) },
-            )
+            (neutral_bg, border_color, neutral_fg)
         };
 
         if let Some(bp) = rounded_rect_path(tx, ty, tw, th, 8.0) {
@@ -884,20 +934,31 @@ pub fn render_timer_pixmap(scale: f32, state: &CornerRenderState) -> Option<Pixm
             draw_play_icon(&mut pixmap, tcx, tcy, toggle_fg, dpi);
         }
 
+        // Reset button
+        let (rx, ry, rw, rh) = BTN_RESET_RECT;
+        let reset_hovered = state.hover == CornerHoverTarget::ResetBtn;
+        let reset_bg = if reset_hovered {
+            rgba(248, 113, 113, 0.28)
+        } else {
+            neutral_bg
+        };
+        if let Some(bp) = rounded_rect_path(rx, ry, rw, rh, 8.0) {
+            let mut p = Paint::default();
+            p.set_color(reset_bg);
+            p.anti_alias = true;
+            pixmap.fill_path(&bp, &p, FillRule::Winding, xf, None);
+            p.set_color(border_color);
+            pixmap.stroke_path(&bp, &p, &Stroke { width: 1.0, ..Stroke::default() }, xf, None);
+        }
+        draw_reset_icon(&mut pixmap, rx + rw * 0.5, ry + rh * 0.5, neutral_fg, dpi);
+
         // Settings button
         let (sx, sy, sw, sh) = BTN_SETTINGS_RECT;
         let settings_hovered = state.hover == CornerHoverTarget::SettingsBtn;
         let settings_bg = if settings_hovered {
             rgba(56, 189, 248, 0.28)
-        } else if is_white {
-            rgba(15, 23, 42, 0.08)
         } else {
-            rgba(255, 255, 255, 0.11)
-        };
-        let settings_fg = if is_white {
-            rgba(17, 24, 39, 1.0)
-        } else {
-            rgba(245, 248, 252, 1.0)
+            neutral_bg
         };
 
         if let Some(bp) = rounded_rect_path(sx, sy, sw, sh, 8.0) {
@@ -908,7 +969,7 @@ pub fn render_timer_pixmap(scale: f32, state: &CornerRenderState) -> Option<Pixm
             p.set_color(border_color);
             pixmap.stroke_path(&bp, &p, &Stroke { width: 1.0, ..Stroke::default() }, xf, None);
         }
-        draw_settings_icon(&mut pixmap, sx + sw * 0.5, sy + sh * 0.5, settings_fg, dpi);
+        draw_settings_icon(&mut pixmap, sx + sw * 0.5, sy + sh * 0.5, neutral_fg, dpi);
     }
 
     let effective_opacity = if state.is_dragging {
@@ -959,7 +1020,7 @@ mod tests {
                 snapshot: snap,
                 body_color: BodyColor::Black,
                 timer_opacity: 0.85,
-                hover: CornerHoverTarget::ToggleBtn,
+                hover: CornerHoverTarget::ResetBtn,
                 is_dragging: false,
                 alarm_pulse: 0.0,
                 blink_on: true,
@@ -973,8 +1034,9 @@ mod tests {
 
     #[test]
     fn corner_hit_test_distinguishes_buttons_and_pill() {
-        assert_eq!(hit_test_corner_logical(160.0, 25.0), CornerHoverTarget::ToggleBtn);
-        assert_eq!(hit_test_corner_logical(192.0, 25.0), CornerHoverTarget::SettingsBtn);
+        assert_eq!(hit_test_corner_logical(130.0, 25.0), CornerHoverTarget::ToggleBtn);
+        assert_eq!(hit_test_corner_logical(164.0, 25.0), CornerHoverTarget::ResetBtn);
+        assert_eq!(hit_test_corner_logical(194.0, 25.0), CornerHoverTarget::SettingsBtn);
         assert_eq!(hit_test_corner_logical(60.0, 25.0), CornerHoverTarget::Pill);
         assert_eq!(hit_test_corner_logical(-1.0, 25.0), CornerHoverTarget::None);
     }
