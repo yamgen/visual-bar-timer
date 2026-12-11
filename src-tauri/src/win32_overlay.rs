@@ -1,4 +1,6 @@
-use crate::types::{DesktopSettings, DisplayInfo, Point2D, TimerSnapshot};
+use crate::types::{
+    DesktopSettings, DisplayInfo, Point2D, TimerSnapshot, TIMER_HEIGHT, TIMER_WIDTH,
+};
 
 #[derive(Debug, Clone)]
 pub enum OverlayCallback {
@@ -18,14 +20,35 @@ pub struct OverlayStateUpdate {
     pub control_visible: bool,
 }
 
+/// Scales the cursor-to-window grab offset proportionally when DPI changes mid-drag,
+/// keeping the grabbed point under the cursor and preventing monitor-edge ping-pong.
+#[cfg(any(windows, test))]
+fn scale_drag_offset_on_dpi_change(
+    offset_x: i32,
+    offset_y: i32,
+    old_scale: f32,
+    new_scale: f32,
+) -> (i32, i32) {
+    let safe_old = old_scale.clamp(0.75, 4.0);
+    let safe_new = new_scale.clamp(0.75, 4.0);
+    let ratio = safe_new / safe_old;
+    let new_w = ((TIMER_WIDTH as f32) * safe_new).round() as i32;
+    let new_h = ((TIMER_HEIGHT as f32) * safe_new).round() as i32;
+    let max_x = (new_w - 1).max(0);
+    let max_y = (new_h - 1).max(0);
+    let next_ox = ((offset_x as f32) * ratio).round() as i32;
+    let next_oy = ((offset_y as f32) * ratio).round() as i32;
+    (next_ox.clamp(0, max_x), next_oy.clamp(0, max_y))
+}
+
 #[cfg(windows)]
 mod imp {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::ffi::OsStr;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::ptr::{null, null_mut};
-    use std::sync::mpsc;
+    use std::sync::{mpsc, Arc};
     use std::thread;
     use std::time::Instant;
 
@@ -62,9 +85,10 @@ mod imp {
         WS_POPUP,
     };
 
+    const WM_CAPTURECHANGED: u32 = 0x0215;
     const WM_MOUSELEAVE: u32 = 0x02A3;
 
-    use super::{OverlayCallback, OverlayStateUpdate};
+    use super::{scale_drag_offset_on_dpi_change, OverlayCallback, OverlayStateUpdate};
     use crate::bar_math::should_update_bar_render;
     use crate::renderer::{
         hit_test_corner_logical, render_bar_pixmap, render_timer_pixmap, swizzle_rgba_to_bgra,
@@ -119,7 +143,7 @@ mod imp {
             let _ = thread::Builder::new()
                 .name("vbt-win32-overlay".into())
                 .spawn(move || {
-                    run_overlay_thread(initial, cmd_rx, ready_tx, Box::new(on_event));
+                    run_overlay_thread(initial, cmd_rx, ready_tx, Arc::new(on_event));
                 });
 
             let (bar_hwnd_raw, displays) = ready_rx.recv().unwrap_or((0, Vec::new()));
@@ -174,11 +198,81 @@ mod imp {
         pressed_target: CornerHoverTarget,
     }
 
+    struct LayeredDraw {
+        hwnd: HWND,
+        x: i32,
+        y: i32,
+        pixmap: tiny_skia::Pixmap,
+    }
+
+    struct ContextMenuSnapshot {
+        timer_hwnd: HWND,
+        control_visible: bool,
+        always_on_top: bool,
+        bar_position: BarPosition,
+        bar_display_id: Option<i64>,
+        displays: Vec<DisplayInfo>,
+        on_event: Arc<dyn Fn(OverlayCallback)>,
+    }
+
+    /// Side effects collected while `STATE` is borrowed and executed strictly *after*
+    /// the `RefCell` guard is dropped, preventing re-entrant Win32 messages (e.g.,
+    /// `WM_DPICHANGED` sent synchronously during `SetWindowPos`/`UpdateLayeredWindow`
+    /// or messages pumped by `TrackPopupMenuEx`) from triggering a `BorrowMutError` panic.
+    enum Win32Action {
+        LayeredDraw(LayeredDraw),
+        MoveWindow {
+            hwnd: HWND,
+            x: i32,
+            y: i32,
+        },
+        ApplyZOrder {
+            bar_hwnd: HWND,
+            timer_hwnd: HWND,
+            always_on_top: bool,
+        },
+        SetTimer {
+            hwnd: HWND,
+            id: usize,
+            elapse_ms: u32,
+        },
+        KillTimer {
+            hwnd: HWND,
+            id: usize,
+        },
+        TrackMouseLeave {
+            hwnd: HWND,
+        },
+        SetCapture {
+            hwnd: HWND,
+        },
+        ReleaseCapture,
+        ShowBalloon {
+            bar_hwnd: HWND,
+            title: String,
+            body: String,
+            already_added: bool,
+        },
+        CleanupNotifyIcon {
+            bar_hwnd: HWND,
+        },
+        ShowContextMenu(ContextMenuSnapshot),
+        Shutdown {
+            bar_hwnd: HWND,
+            timer_hwnd: HWND,
+            cleanup_notify: bool,
+        },
+        Callback {
+            on_event: Arc<dyn Fn(OverlayCallback)>,
+            event: OverlayCallback,
+        },
+    }
+
     struct OverlayThreadState {
         bar_hwnd: HWND,
         timer_hwnd: HWND,
         cmd_rx: mpsc::Receiver<OverlayCmd>,
-        on_event: Box<dyn Fn(OverlayCallback)>,
+        on_event: Arc<dyn Fn(OverlayCallback)>,
 
         displays: Vec<DisplayInfo>,
         snapshot: TimerSnapshot,
@@ -204,6 +298,46 @@ mod imp {
 
     thread_local! {
         static STATE: RefCell<Option<OverlayThreadState>> = const { RefCell::new(None) };
+        static IN_DPI_CHANGE: Cell<bool> = const { Cell::new(false) };
+    }
+
+    struct DpiChangeGuard;
+
+    impl DpiChangeGuard {
+        fn enter() -> Option<Self> {
+            IN_DPI_CHANGE.with(|flag| {
+                if flag.get() {
+                    None
+                } else {
+                    flag.set(true);
+                    Some(Self)
+                }
+            })
+        }
+    }
+
+    impl Drop for DpiChangeGuard {
+        fn drop(&mut self) {
+            IN_DPI_CHANGE.with(|flag| flag.set(false));
+        }
+    }
+
+    fn with_state<R>(f: impl FnOnce(&OverlayThreadState) -> R) -> Option<R> {
+        STATE.with(|cell| {
+            let Ok(guard) = cell.try_borrow() else {
+                return None;
+            };
+            guard.as_ref().map(f)
+        })
+    }
+
+    fn with_state_mut<R>(f: impl FnOnce(&mut OverlayThreadState) -> R) -> Option<R> {
+        STATE.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                return None;
+            };
+            guard.as_mut().map(f)
+        })
     }
 
     fn to_wide(s: &str) -> Vec<u16> {
@@ -452,6 +586,293 @@ mod imp {
         ReleaseDC(null_mut(), screen_dc);
     }
 
+    unsafe fn apply_z_order_raw(bar_hwnd: HWND, timer_hwnd: HWND, always_on_top: bool) {
+        let insert_after = if always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        SetWindowPos(bar_hwnd, insert_after, 0, 0, 0, 0, flags);
+        SetWindowPos(timer_hwnd, insert_after, 0, 0, 0, 0, flags);
+    }
+
+    unsafe fn show_balloon_notification_raw(
+        bar_hwnd: HWND,
+        title: &str,
+        body: &str,
+        already_added: bool,
+    ) {
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = bar_hwnd;
+        nid.uID = NOTIFY_ICON_ID;
+        nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
+        nid.dwInfoFlags = NIIF_NOSOUND;
+        nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+
+        let tip_w = to_wide("Visual Bar Timer Plus");
+        for (dst, &src) in nid.szTip.iter_mut().zip(tip_w.iter()) {
+            *dst = src;
+        }
+        let title_w = to_wide(title);
+        for (dst, &src) in nid.szInfoTitle.iter_mut().zip(title_w.iter()) {
+            *dst = src;
+        }
+        let body_w = to_wide(body);
+        for (dst, &src) in nid.szInfo.iter_mut().zip(body_w.iter()) {
+            *dst = src;
+        }
+
+        if already_added {
+            Shell_NotifyIconW(NIM_MODIFY, &nid);
+        } else {
+            Shell_NotifyIconW(NIM_ADD, &nid);
+        }
+        SetTimer(bar_hwnd, NOTIFY_CLEANUP_TIMER_ID, 6000, None);
+    }
+
+    unsafe fn cleanup_notify_icon_raw(bar_hwnd: HWND) {
+        KillTimer(bar_hwnd, NOTIFY_CLEANUP_TIMER_ID);
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = bar_hwnd;
+        nid.uID = NOTIFY_ICON_ID;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+
+    unsafe fn show_native_context_menu_raw(snap: &ContextMenuSnapshot) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+
+        let add_item = |m, id: u32, text: &str, checked: bool| {
+            let w = to_wide(text);
+            let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
+            AppendMenuW(m, flags, id as usize, w.as_ptr());
+        };
+        let add_sep = |m| {
+            AppendMenuW(m, MF_SEPARATOR, 0, null());
+        };
+
+        add_item(
+            menu,
+            MENU_TOGGLE_CONTROL,
+            if snap.control_visible {
+                "設定・操作画面を隠す"
+            } else {
+                "設定・操作画面を開く"
+            },
+            false,
+        );
+        add_sep(menu);
+        add_item(menu, MENU_START_STOP, "スタート / ストップ (Space)", false);
+        add_item(menu, MENU_RESET, "リセット (R)", false);
+        add_sep(menu);
+        add_item(
+            menu,
+            MENU_PRESET_POMODORO,
+            "プリセット: ポモドーロ (25分 / 5分 × 4回)",
+            false,
+        );
+        add_item(menu, MENU_PRESET_60M, "プリセット: 60分カウントダウン", false);
+        add_item(menu, MENU_PRESET_15M, "プリセット: 15分カウントダウン", false);
+        add_sep(menu);
+        add_item(menu, MENU_TOGGLE_ONTOP, "常に最前面に表示 (T)", snap.always_on_top);
+        add_item(
+            menu,
+            MENU_TOGGLE_BAR_POS,
+            if snap.bar_position == BarPosition::Top {
+                "バーを画面下部に移動"
+            } else {
+                "バーを画面上部に移動"
+            },
+            false,
+        );
+
+        // Display submenu
+        let disp_menu = CreatePopupMenu();
+        if !disp_menu.is_null() {
+            add_item(
+                disp_menu,
+                MENU_DISPLAY_PRIMARY,
+                "プライマリ (自動)",
+                snap.bar_display_id.is_none(),
+            );
+            add_sep(disp_menu);
+            for (idx, d) in snap.displays.iter().enumerate() {
+                let num = idx + 1;
+                let mut meta = Vec::new();
+                if d.width > 0 && d.height > 0 {
+                    meta.push(format!("{}×{}", d.width, d.height));
+                }
+                if d.is_primary {
+                    meta.push("メイン".to_string());
+                }
+                let meta_str = if meta.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", meta.join("・"))
+                };
+                let label = if d.label.is_empty() {
+                    format!("ディスプレイ {}{}", num, meta_str)
+                } else {
+                    format!("{}: {}{}", num, d.label, meta_str)
+                };
+                add_item(
+                    disp_menu,
+                    MENU_DISPLAY_BASE + idx as u32,
+                    &label,
+                    snap.bar_display_id == Some(d.id),
+                );
+            }
+            let sub_w = to_wide("バーの表示ディスプレイ");
+            AppendMenuW(menu, MF_POPUP, disp_menu as usize, sub_w.as_ptr());
+        }
+
+        add_item(menu, MENU_RESET_TIMER_POS, "時間表示を右下に戻す", false);
+        add_item(menu, MENU_TOGGLE_COLOR, "本体色切替 (クロ / シロ)", false);
+        add_sep(menu);
+        add_item(menu, MENU_QUIT, "終了", false);
+
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        SetForegroundWindow(snap.timer_hwnd);
+        let cmd = TrackPopupMenuEx(
+            menu,
+            TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            snap.timer_hwnd,
+            null(),
+        ) as u32;
+        DestroyMenu(menu);
+
+        match cmd {
+            MENU_TOGGLE_CONTROL => {
+                if snap.control_visible {
+                    (snap.on_event)(OverlayCallback::HideSettings);
+                } else {
+                    (snap.on_event)(OverlayCallback::OpenSettings);
+                }
+            }
+            MENU_START_STOP => (snap.on_event)(OverlayCallback::Command("start-stop".into())),
+            MENU_RESET => (snap.on_event)(OverlayCallback::Command("reset".into())),
+            MENU_PRESET_POMODORO => {
+                (snap.on_event)(OverlayCallback::Command("preset-pomodoro".into()))
+            }
+            MENU_PRESET_60M => (snap.on_event)(OverlayCallback::Command("preset-60m".into())),
+            MENU_PRESET_15M => (snap.on_event)(OverlayCallback::Command("preset-15m".into())),
+            MENU_TOGGLE_ONTOP => {
+                (snap.on_event)(OverlayCallback::Command("toggle-always-on-top".into()))
+            }
+            MENU_TOGGLE_BAR_POS => {
+                (snap.on_event)(OverlayCallback::Command("toggle-bar-position".into()))
+            }
+            MENU_RESET_TIMER_POS => (snap.on_event)(OverlayCallback::ResetTimerPosition),
+            MENU_TOGGLE_COLOR => {
+                (snap.on_event)(OverlayCallback::Command("toggle-body-color".into()))
+            }
+            MENU_QUIT => (snap.on_event)(OverlayCallback::QuitApp),
+            MENU_DISPLAY_PRIMARY => {
+                (snap.on_event)(OverlayCallback::Command("set-bar-display:primary".into()));
+            }
+            id if id >= MENU_DISPLAY_BASE => {
+                let idx = (id - MENU_DISPLAY_BASE) as usize;
+                if let Some(d) = snap.displays.get(idx) {
+                    (snap.on_event)(OverlayCallback::Command(format!(
+                        "set-bar-display:{}",
+                        d.id
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    unsafe fn execute_actions(actions: Vec<Win32Action>) {
+        for action in actions {
+            match action {
+                Win32Action::LayeredDraw(draw) => {
+                    update_layered_from_pixmap(draw.hwnd, draw.x, draw.y, &draw.pixmap);
+                }
+                Win32Action::MoveWindow { hwnd, x, y } => {
+                    SetWindowPos(
+                        hwnd,
+                        null_mut(),
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+                    );
+                }
+                Win32Action::ApplyZOrder {
+                    bar_hwnd,
+                    timer_hwnd,
+                    always_on_top,
+                } => {
+                    apply_z_order_raw(bar_hwnd, timer_hwnd, always_on_top);
+                }
+                Win32Action::SetTimer {
+                    hwnd,
+                    id,
+                    elapse_ms,
+                } => {
+                    SetTimer(hwnd, id, elapse_ms, None);
+                }
+                Win32Action::KillTimer { hwnd, id } => {
+                    KillTimer(hwnd, id);
+                }
+                Win32Action::TrackMouseLeave { hwnd } => {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut tme);
+                }
+                Win32Action::SetCapture { hwnd } => {
+                    SetCapture(hwnd);
+                }
+                Win32Action::ReleaseCapture => {
+                    ReleaseCapture();
+                }
+                Win32Action::ShowBalloon {
+                    bar_hwnd,
+                    title,
+                    body,
+                    already_added,
+                } => {
+                    show_balloon_notification_raw(bar_hwnd, &title, &body, already_added);
+                }
+                Win32Action::CleanupNotifyIcon { bar_hwnd } => {
+                    cleanup_notify_icon_raw(bar_hwnd);
+                }
+                Win32Action::ShowContextMenu(snap) => {
+                    show_native_context_menu_raw(&snap);
+                }
+                Win32Action::Shutdown {
+                    bar_hwnd,
+                    timer_hwnd,
+                    cleanup_notify,
+                } => {
+                    if cleanup_notify {
+                        cleanup_notify_icon_raw(bar_hwnd);
+                    }
+                    DestroyWindow(timer_hwnd);
+                    DestroyWindow(bar_hwnd);
+                    PostQuitMessage(0);
+                }
+                Win32Action::Callback { on_event, event } => {
+                    (on_event)(event);
+                }
+            }
+        }
+    }
+
     impl OverlayThreadState {
         fn alarm_and_blink_phases(&self) -> (f32, bool) {
             let ms = self.anim_started.elapsed().as_millis() as f32;
@@ -462,34 +883,44 @@ mod imp {
             (pulse, blink_on)
         }
 
-        fn sync_anim_timer(&mut self) {
+        fn push_anim_timer_actions(&mut self, actions: &mut Vec<Win32Action>) {
             let needs_anim = self.snapshot.is_alarming
                 || self.snapshot.blink_time
                 || self.snapshot.blink_repeat_count;
             if needs_anim && !self.anim_active {
                 self.anim_active = true;
                 self.anim_started = Instant::now();
-                unsafe {
-                    SetTimer(self.timer_hwnd, ANIM_TIMER_ID, 80, None);
-                }
+                actions.push(Win32Action::SetTimer {
+                    hwnd: self.timer_hwnd,
+                    id: ANIM_TIMER_ID,
+                    elapse_ms: 80,
+                });
             } else if !needs_anim && self.anim_active {
                 self.anim_active = false;
-                unsafe {
-                    KillTimer(self.timer_hwnd, ANIM_TIMER_ID);
-                }
+                actions.push(Win32Action::KillTimer {
+                    hwnd: self.timer_hwnd,
+                    id: ANIM_TIMER_ID,
+                });
             }
         }
 
-        fn apply_z_order(&self) {
-            let insert_after = if self.desktop.always_on_top {
-                HWND_TOPMOST
-            } else {
-                HWND_NOTOPMOST
-            };
-            let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-            unsafe {
-                SetWindowPos(self.bar_hwnd, insert_after, 0, 0, 0, 0, flags);
-                SetWindowPos(self.timer_hwnd, insert_after, 0, 0, 0, 0, flags);
+        fn z_order_action(&self) -> Win32Action {
+            Win32Action::ApplyZOrder {
+                bar_hwnd: self.bar_hwnd,
+                timer_hwnd: self.timer_hwnd,
+                always_on_top: self.desktop.always_on_top,
+            }
+        }
+
+        fn context_menu_snapshot(&self) -> ContextMenuSnapshot {
+            ContextMenuSnapshot {
+                timer_hwnd: self.timer_hwnd,
+                control_visible: self.control_visible,
+                always_on_top: self.desktop.always_on_top,
+                bar_position: self.desktop.bar_position,
+                bar_display_id: self.desktop.bar_display_id,
+                displays: self.displays.clone(),
+                on_event: Arc::clone(&self.on_event),
             }
         }
 
@@ -508,7 +939,7 @@ mod imp {
             }
         }
 
-        fn redraw_bar(&mut self, force: bool) {
+        fn prepare_redraw_bar(&mut self, force: bool) -> Option<LayeredDraw> {
             let (bx, by, bw, bh, scale) = self.bar_geometry();
             let geom_changed = bw != self.bar_width_px
                 || bh != self.bar_height_px
@@ -544,7 +975,7 @@ mod imp {
             );
 
             if !decision.should_update {
-                return;
+                return None;
             }
 
             self.last_bar_px = Some(decision.next_px);
@@ -562,14 +993,15 @@ mod imp {
                 dpi_scale: scale,
             };
 
-            if let Some(pixmap) = render_bar_pixmap(bw, bh, &render_state) {
-                unsafe {
-                    update_layered_from_pixmap(self.bar_hwnd, bx, by, &pixmap);
-                }
-            }
+            render_bar_pixmap(bw, bh, &render_state).map(|pixmap| LayeredDraw {
+                hwnd: self.bar_hwnd,
+                x: bx,
+                y: by,
+                pixmap,
+            })
         }
 
-        fn redraw_timer(&mut self) {
+        fn prepare_redraw_timer(&self) -> Option<LayeredDraw> {
             let (pulse, blink_on) = self.alarm_and_blink_phases();
             let is_dragging = self.drag.as_ref().map(|d| d.dragging).unwrap_or(false);
             let render_state = CornerRenderState {
@@ -581,206 +1013,16 @@ mod imp {
                 alarm_pulse: pulse,
                 blink_on,
             };
-            if let Some(pixmap) = render_timer_pixmap(self.timer_dpi_scale, &render_state) {
-                unsafe {
-                    update_layered_from_pixmap(
-                        self.timer_hwnd,
-                        self.timer_pos.x,
-                        self.timer_pos.y,
-                        &pixmap,
-                    );
-                }
-            }
+            render_timer_pixmap(self.timer_dpi_scale, &render_state).map(|pixmap| LayeredDraw {
+                hwnd: self.timer_hwnd,
+                x: self.timer_pos.x,
+                y: self.timer_pos.y,
+                pixmap,
+            })
         }
 
-        fn show_balloon_notification(&mut self, title: &str, body: &str) {
-            unsafe {
-                let mut nid: NOTIFYICONDATAW = zeroed();
-                nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = self.bar_hwnd;
-                nid.uID = NOTIFY_ICON_ID;
-                nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
-                nid.dwInfoFlags = NIIF_NOSOUND;
-                nid.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-
-                let tip_w = to_wide("Visual Bar Timer Plus");
-                for (dst, &src) in nid.szTip.iter_mut().zip(tip_w.iter()) {
-                    *dst = src;
-                }
-                let title_w = to_wide(title);
-                for (dst, &src) in nid.szInfoTitle.iter_mut().zip(title_w.iter()) {
-                    *dst = src;
-                }
-                let body_w = to_wide(body);
-                for (dst, &src) in nid.szInfo.iter_mut().zip(body_w.iter()) {
-                    *dst = src;
-                }
-
-                if self.notify_icon_added {
-                    Shell_NotifyIconW(NIM_MODIFY, &nid);
-                } else {
-                    Shell_NotifyIconW(NIM_ADD, &nid);
-                    self.notify_icon_added = true;
-                }
-                SetTimer(self.bar_hwnd, NOTIFY_CLEANUP_TIMER_ID, 6000, None);
-            }
-        }
-
-        fn cleanup_notify_icon(&mut self) {
-            if !self.notify_icon_added {
-                return;
-            }
-            self.notify_icon_added = false;
-            unsafe {
-                KillTimer(self.bar_hwnd, NOTIFY_CLEANUP_TIMER_ID);
-                let mut nid: NOTIFYICONDATAW = zeroed();
-                nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-                nid.hWnd = self.bar_hwnd;
-                nid.uID = NOTIFY_ICON_ID;
-                Shell_NotifyIconW(NIM_DELETE, &nid);
-            }
-        }
-
-        fn show_native_context_menu(&self) {
-            unsafe {
-                let menu = CreatePopupMenu();
-                if menu.is_null() {
-                    return;
-                }
-
-                let add_item = |m, id: u32, text: &str, checked: bool| {
-                    let w = to_wide(text);
-                    let flags = MF_STRING | if checked { MF_CHECKED } else { 0 };
-                    AppendMenuW(m, flags, id as usize, w.as_ptr());
-                };
-                let add_sep = |m| {
-                    AppendMenuW(m, MF_SEPARATOR, 0, null());
-                };
-
-                add_item(
-                    menu,
-                    MENU_TOGGLE_CONTROL,
-                    if self.control_visible {
-                        "設定・操作画面を隠す"
-                    } else {
-                        "設定・操作画面を開く"
-                    },
-                    false,
-                );
-                add_sep(menu);
-                add_item(menu, MENU_START_STOP, "スタート / ストップ (Space)", false);
-                add_item(menu, MENU_RESET, "リセット (R)", false);
-                add_sep(menu);
-                add_item(menu, MENU_PRESET_POMODORO, "プリセット: ポモドーロ (25分 / 5分 × 4回)", false);
-                add_item(menu, MENU_PRESET_60M, "プリセット: 60分カウントダウン", false);
-                add_item(menu, MENU_PRESET_15M, "プリセット: 15分カウントダウン", false);
-                add_sep(menu);
-                add_item(menu, MENU_TOGGLE_ONTOP, "常に最前面に表示 (T)", self.desktop.always_on_top);
-                add_item(
-                    menu,
-                    MENU_TOGGLE_BAR_POS,
-                    if self.desktop.bar_position == BarPosition::Top {
-                        "バーを画面下部に移動"
-                    } else {
-                        "バーを画面上部に移動"
-                    },
-                    false,
-                );
-
-                // Display submenu
-                let disp_menu = CreatePopupMenu();
-                if !disp_menu.is_null() {
-                    add_item(
-                        disp_menu,
-                        MENU_DISPLAY_PRIMARY,
-                        "プライマリ (自動)",
-                        self.desktop.bar_display_id.is_none(),
-                    );
-                    add_sep(disp_menu);
-                    for (idx, d) in self.displays.iter().enumerate() {
-                        let num = idx + 1;
-                        let mut meta = Vec::new();
-                        if d.width > 0 && d.height > 0 {
-                            meta.push(format!("{}×{}", d.width, d.height));
-                        }
-                        if d.is_primary {
-                            meta.push("メイン".to_string());
-                        }
-                        let meta_str = if meta.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", meta.join("・"))
-                        };
-                        let label = if d.label.is_empty() {
-                            format!("ディスプレイ {}{}", num, meta_str)
-                        } else {
-                            format!("{}: {}{}", num, d.label, meta_str)
-                        };
-                        add_item(
-                            disp_menu,
-                            MENU_DISPLAY_BASE + idx as u32,
-                            &label,
-                            self.desktop.bar_display_id == Some(d.id),
-                        );
-                    }
-                    let sub_w = to_wide("バーの表示ディスプレイ");
-                    AppendMenuW(menu, MF_POPUP, disp_menu as usize, sub_w.as_ptr());
-                }
-
-                add_item(menu, MENU_RESET_TIMER_POS, "時間表示を右下に戻す", false);
-                add_item(menu, MENU_TOGGLE_COLOR, "本体色切替 (クロ / シロ)", false);
-                add_sep(menu);
-                add_item(menu, MENU_QUIT, "終了", false);
-
-                let mut pt: POINT = zeroed();
-                GetCursorPos(&mut pt);
-                SetForegroundWindow(self.timer_hwnd);
-                let cmd = TrackPopupMenuEx(
-                    menu,
-                    TPM_LEFTALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
-                    pt.x,
-                    pt.y,
-                    self.timer_hwnd,
-                    null(),
-                ) as u32;
-                DestroyMenu(menu);
-
-                match cmd {
-                    MENU_TOGGLE_CONTROL => {
-                        if self.control_visible {
-                            (self.on_event)(OverlayCallback::HideSettings);
-                        } else {
-                            (self.on_event)(OverlayCallback::OpenSettings);
-                        }
-                    }
-                    MENU_START_STOP => (self.on_event)(OverlayCallback::Command("start-stop".into())),
-                    MENU_RESET => (self.on_event)(OverlayCallback::Command("reset".into())),
-                    MENU_PRESET_POMODORO => (self.on_event)(OverlayCallback::Command("preset-pomodoro".into())),
-                    MENU_PRESET_60M => (self.on_event)(OverlayCallback::Command("preset-60m".into())),
-                    MENU_PRESET_15M => (self.on_event)(OverlayCallback::Command("preset-15m".into())),
-                    MENU_TOGGLE_ONTOP => (self.on_event)(OverlayCallback::Command("toggle-always-on-top".into())),
-                    MENU_TOGGLE_BAR_POS => (self.on_event)(OverlayCallback::Command("toggle-bar-position".into())),
-                    MENU_RESET_TIMER_POS => (self.on_event)(OverlayCallback::ResetTimerPosition),
-                    MENU_TOGGLE_COLOR => (self.on_event)(OverlayCallback::Command("toggle-body-color".into())),
-                    MENU_QUIT => (self.on_event)(OverlayCallback::QuitApp),
-                    MENU_DISPLAY_PRIMARY => {
-                        (self.on_event)(OverlayCallback::Command("set-bar-display:primary".into()));
-                    }
-                    id if id >= MENU_DISPLAY_BASE => {
-                        let idx = (id - MENU_DISPLAY_BASE) as usize;
-                        if let Some(d) = self.displays.get(idx) {
-                            (self.on_event)(OverlayCallback::Command(format!(
-                                "set-bar-display:{}",
-                                d.id
-                            )));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        fn process_commands(&mut self) -> bool {
+        fn process_commands(&mut self) -> Vec<Win32Action> {
+            let mut actions = Vec::new();
             let mut should_quit = false;
             let mut latest_sync: Option<OverlayStateUpdate> = None;
             let mut reset_pos = false;
@@ -798,13 +1040,14 @@ mod imp {
             }
 
             if should_quit {
-                self.cleanup_notify_icon();
-                unsafe {
-                    DestroyWindow(self.timer_hwnd);
-                    DestroyWindow(self.bar_hwnd);
-                    PostQuitMessage(0);
-                }
-                return true;
+                let cleanup_notify = self.notify_icon_added;
+                self.notify_icon_added = false;
+                actions.push(Win32Action::Shutdown {
+                    bar_hwnd: self.bar_hwnd,
+                    timer_hwnd: self.timer_hwnd,
+                    cleanup_notify,
+                });
+                return actions;
             }
 
             if let Some(upd) = latest_sync {
@@ -819,14 +1062,18 @@ mod imp {
                 if prev_ontop != self.desktop.always_on_top
                     || (self.desktop.always_on_top && prev_alarming != self.snapshot.is_alarming)
                 {
-                    self.apply_z_order();
+                    actions.push(self.z_order_action());
                 }
 
                 let force_bar = prev_display != self.desktop.bar_display_id
                     || prev_pos != self.desktop.bar_position;
-                self.sync_anim_timer();
-                self.redraw_bar(force_bar);
-                self.redraw_timer();
+                self.push_anim_timer_actions(&mut actions);
+                if let Some(draw) = self.prepare_redraw_bar(force_bar) {
+                    actions.push(Win32Action::LayeredDraw(draw));
+                }
+                if let Some(draw) = self.prepare_redraw_timer() {
+                    actions.push(Win32Action::LayeredDraw(draw));
+                }
             }
 
             if reset_pos {
@@ -834,39 +1081,59 @@ mod imp {
                 self.timer_pos = pos;
                 self.timer_dpi_scale = scale;
                 self.desktop.timer_position = None;
-                self.redraw_timer();
+                if let Some(draw) = self.prepare_redraw_timer() {
+                    actions.push(Win32Action::LayeredDraw(draw));
+                }
                 if self.desktop.always_on_top {
-                    self.apply_z_order();
+                    actions.push(self.z_order_action());
                 }
             }
 
             if let Some((title, body)) = notify_msg {
-                self.show_balloon_notification(&title, &body);
+                let already_added = self.notify_icon_added;
+                self.notify_icon_added = true;
+                actions.push(Win32Action::ShowBalloon {
+                    bar_hwnd: self.bar_hwnd,
+                    title,
+                    body,
+                    already_added,
+                });
                 // Windows Shell が通知表示時にタスクバー (Shell_TrayWnd) を最前面へ引き上げるため、
                 // 通知直後と 400ms 後のワンショットでのみ TOPMOST を再適用する（常時ポーリングなし・負荷ゼロ）
                 if self.desktop.always_on_top {
-                    self.apply_z_order();
-                    unsafe {
-                        SetTimer(self.bar_hwnd, TOPMOST_REASSERT_TIMER_ID, 400, None);
-                    }
+                    actions.push(self.z_order_action());
+                    actions.push(Win32Action::SetTimer {
+                        hwnd: self.bar_hwnd,
+                        id: TOPMOST_REASSERT_TIMER_ID,
+                        elapse_ms: 400,
+                    });
                 }
             }
 
             if show_menu {
-                self.show_native_context_menu();
+                actions.push(Win32Action::ShowContextMenu(self.context_menu_snapshot()));
             }
 
-            false
+            actions
         }
 
-        fn handle_displays_changed(&mut self) {
-            self.displays = enumerate_displays();
+        fn handle_displays_changed(&mut self, displays: Vec<DisplayInfo>) -> Vec<Win32Action> {
+            let mut actions = Vec::new();
+            self.displays = displays;
             let (pos, scale) = resolve_timer_pos(&self.displays, self.desktop.timer_position);
             self.timer_pos = pos;
             self.timer_dpi_scale = scale;
-            self.redraw_bar(true);
-            self.redraw_timer();
-            (self.on_event)(OverlayCallback::DisplaysChanged(self.displays.clone()));
+            if let Some(draw) = self.prepare_redraw_bar(true) {
+                actions.push(Win32Action::LayeredDraw(draw));
+            }
+            if let Some(draw) = self.prepare_redraw_timer() {
+                actions.push(Win32Action::LayeredDraw(draw));
+            }
+            actions.push(Win32Action::Callback {
+                on_event: Arc::clone(&self.on_event),
+                event: OverlayCallback::DisplaysChanged(self.displays.clone()),
+            });
+            actions
         }
     }
 
@@ -878,40 +1145,48 @@ mod imp {
     ) -> LRESULT {
         match msg {
             WM_APP_WAKE => {
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.process_commands();
-                    }
-                });
+                if let Some(actions) = with_state_mut(|st| st.process_commands()) {
+                    execute_actions(actions);
+                }
                 0
             }
             WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.handle_displays_changed();
-                    }
-                });
+                let displays = enumerate_displays();
+                if let Some(actions) = with_state_mut(|st| st.handle_displays_changed(displays)) {
+                    execute_actions(actions);
+                }
                 0
             }
             WM_TIMER => {
                 if wparam == NOTIFY_CLEANUP_TIMER_ID {
-                    STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            st.cleanup_notify_icon();
-                            if st.desktop.always_on_top {
-                                st.apply_z_order();
-                            }
+                    if let Some(actions) = with_state_mut(|st| {
+                        let mut acts = Vec::new();
+                        if st.notify_icon_added {
+                            st.notify_icon_added = false;
+                            acts.push(Win32Action::CleanupNotifyIcon {
+                                bar_hwnd: st.bar_hwnd,
+                            });
                         }
-                    });
+                        if st.desktop.always_on_top {
+                            acts.push(st.z_order_action());
+                        }
+                        acts
+                    }) {
+                        execute_actions(actions);
+                    }
                 } else if wparam == TOPMOST_REASSERT_TIMER_ID {
                     KillTimer(hwnd, TOPMOST_REASSERT_TIMER_ID);
-                    STATE.with(|cell| {
-                        if let Some(st) = cell.borrow().as_ref() {
-                            if st.desktop.always_on_top {
-                                st.apply_z_order();
-                            }
+                    if let Some(action) = with_state(|st| {
+                        if st.desktop.always_on_top {
+                            Some(st.z_order_action())
+                        } else {
+                            None
                         }
-                    });
+                    })
+                    .flatten()
+                    {
+                        execute_actions(vec![action]);
+                    }
                 }
                 0
             }
@@ -928,39 +1203,91 @@ mod imp {
         match msg {
             WM_TIMER => {
                 if wparam == ANIM_TIMER_ID {
-                    STATE.with(|cell| {
-                        if let Some(st) = cell.borrow_mut().as_mut() {
-                            if st.snapshot.is_alarming {
-                                st.redraw_bar(true);
+                    if let Some(actions) = with_state_mut(|st| {
+                        let mut acts = Vec::new();
+                        if st.snapshot.is_alarming {
+                            if let Some(draw) = st.prepare_redraw_bar(true) {
+                                acts.push(Win32Action::LayeredDraw(draw));
                             }
-                            st.redraw_timer();
                         }
-                    });
+                        if let Some(draw) = st.prepare_redraw_timer() {
+                            acts.push(Win32Action::LayeredDraw(draw));
+                        }
+                        acts
+                    }) {
+                        execute_actions(actions);
+                    }
                 }
                 0
             }
             WM_DPICHANGED => {
-                let new_dpi = (wparam & 0xffff) as u32;
-                let suggested = *(lparam as *const RECT);
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.timer_dpi_scale = (new_dpi as f32 / 96.0).clamp(0.75, 4.0);
-                        st.timer_pos = Point2D {
-                            x: suggested.left,
-                            y: suggested.top,
-                        };
-                        st.redraw_timer();
+                let Some(_dpi_guard) = DpiChangeGuard::enter() else {
+                    return 0;
+                };
+                let raw_dpi = (wparam & 0xffff) as u32;
+                let new_dpi = if raw_dpi == 0 { 96 } else { raw_dpi };
+                let new_scale = (new_dpi as f32 / 96.0).clamp(0.75, 4.0);
+                let suggested = if lparam != 0 {
+                    Some(*(lparam as *const RECT))
+                } else {
+                    None
+                };
+
+                if let Some(actions) = with_state_mut(|st| {
+                    let old_scale = st.timer_dpi_scale;
+                    if (new_scale - old_scale).abs() < 0.001 {
+                        return Vec::new();
                     }
-                });
+
+                    st.timer_dpi_scale = new_scale;
+                    let mut is_dragging = false;
+                    if let Some(drag) = st.drag.as_mut() {
+                        let (next_ox, next_oy) = scale_drag_offset_on_dpi_change(
+                            drag.offset_x,
+                            drag.offset_y,
+                            old_scale,
+                            new_scale,
+                        );
+                        drag.offset_x = next_ox;
+                        drag.offset_y = next_oy;
+                        if drag.dragging {
+                            is_dragging = true;
+                            let mut cur: POINT = zeroed();
+                            GetCursorPos(&mut cur);
+                            st.timer_pos = Point2D {
+                                x: cur.x - drag.offset_x,
+                                y: cur.y - drag.offset_y,
+                            };
+                        }
+                    }
+
+                    if !is_dragging {
+                        if let Some(rc) = suggested {
+                            st.timer_pos = Point2D {
+                                x: rc.left,
+                                y: rc.top,
+                            };
+                        }
+                    }
+
+                    let mut acts = Vec::new();
+                    if let Some(draw) = st.prepare_redraw_timer() {
+                        acts.push(Win32Action::LayeredDraw(draw));
+                    }
+                    acts
+                }) {
+                    execute_actions(actions);
+                }
                 0
             }
             WM_SETCURSOR => {
-                let hover = STATE.with(|cell| {
-                    cell.borrow()
-                        .as_ref()
-                        .map(|st| (st.hover, st.drag.as_ref().map(|d| d.dragging).unwrap_or(false)))
-                        .unwrap_or((CornerHoverTarget::None, false))
-                });
+                let hover = with_state(|st| {
+                    (
+                        st.hover,
+                        st.drag.as_ref().map(|d| d.dragging).unwrap_or(false),
+                    )
+                })
+                .unwrap_or((CornerHoverTarget::None, false));
                 let cursor_id = if hover.1 {
                     IDC_SIZEALL
                 } else {
@@ -979,170 +1306,202 @@ mod imp {
                 let cx = (lparam & 0xffff) as i16 as f32;
                 let cy = ((lparam >> 16) & 0xffff) as i16 as f32;
 
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        if !st.tracking_mouse {
-                            let mut tme = TRACKMOUSEEVENT {
-                                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                                dwFlags: TME_LEAVE,
-                                hwndTrack: hwnd,
-                                dwHoverTime: 0,
-                            };
-                            TrackMouseEvent(&mut tme);
-                            st.tracking_mouse = true;
-                        }
+                if let Some(actions) = with_state_mut(|st| {
+                    let mut acts = Vec::new();
+                    if !st.tracking_mouse {
+                        st.tracking_mouse = true;
+                        acts.push(Win32Action::TrackMouseLeave { hwnd });
+                    }
 
-                        if st.drag.is_some() {
-                            let mut started_dragging = false;
-                            let mut move_to: Option<(i32, i32)> = None;
-                            if let Some(drag) = st.drag.as_mut() {
-                                if drag.pressed_target == CornerHoverTarget::Pill {
-                                    let mut cur: POINT = zeroed();
-                                    GetCursorPos(&mut cur);
-                                    if !drag.dragging {
-                                        let dx = (cur.x - drag.start_cursor.x) as f32;
-                                        let dy = (cur.y - drag.start_cursor.y) as f32;
-                                        if dx.hypot(dy) >= 3.0 {
-                                            drag.dragging = true;
-                                            started_dragging = true;
-                                        }
-                                    }
-                                    if drag.dragging {
-                                        move_to = Some((cur.x - drag.offset_x, cur.y - drag.offset_y));
+                    if st.drag.is_some() {
+                        let mut started_dragging = false;
+                        let mut move_to: Option<(i32, i32)> = None;
+                        if let Some(drag) = st.drag.as_mut() {
+                            if drag.pressed_target == CornerHoverTarget::Pill {
+                                let mut cur: POINT = zeroed();
+                                GetCursorPos(&mut cur);
+                                if !drag.dragging {
+                                    let dx = (cur.x - drag.start_cursor.x) as f32;
+                                    let dy = (cur.y - drag.start_cursor.y) as f32;
+                                    if dx.hypot(dy) >= 3.0 {
+                                        drag.dragging = true;
+                                        started_dragging = true;
                                     }
                                 }
-                            }
-                            if started_dragging {
-                                st.redraw_timer();
-                            }
-                            if let Some((nx, ny)) = move_to {
-                                if nx != st.timer_pos.x || ny != st.timer_pos.y {
-                                    st.timer_pos = Point2D { x: nx, y: ny };
-                                    SetWindowPos(
-                                        hwnd,
-                                        null_mut(),
-                                        nx,
-                                        ny,
-                                        0,
-                                        0,
-                                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
-                                    );
+                                if drag.dragging {
+                                    move_to = Some((cur.x - drag.offset_x, cur.y - drag.offset_y));
                                 }
                             }
-                            return;
                         }
+                        if started_dragging {
+                            if let Some(draw) = st.prepare_redraw_timer() {
+                                acts.push(Win32Action::LayeredDraw(draw));
+                            }
+                        }
+                        if let Some((nx, ny)) = move_to {
+                            if nx != st.timer_pos.x || ny != st.timer_pos.y {
+                                st.timer_pos = Point2D { x: nx, y: ny };
+                                acts.push(Win32Action::MoveWindow { hwnd, x: nx, y: ny });
+                            }
+                        }
+                        return acts;
+                    }
 
-                        let lx = cx / st.timer_dpi_scale;
-                        let ly = cy / st.timer_dpi_scale;
-                        let next_hover = hit_test_corner_logical(lx, ly);
-                        if next_hover != st.hover {
-                            st.hover = next_hover;
-                            st.redraw_timer();
+                    let lx = cx / st.timer_dpi_scale;
+                    let ly = cy / st.timer_dpi_scale;
+                    let next_hover = hit_test_corner_logical(lx, ly);
+                    if next_hover != st.hover {
+                        st.hover = next_hover;
+                        if let Some(draw) = st.prepare_redraw_timer() {
+                            acts.push(Win32Action::LayeredDraw(draw));
                         }
                     }
-                });
+                    acts
+                }) {
+                    execute_actions(actions);
+                }
                 0
             }
             WM_MOUSELEAVE => {
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        st.tracking_mouse = false;
-                        if st.hover != CornerHoverTarget::None {
-                            st.hover = CornerHoverTarget::None;
-                            st.redraw_timer();
+                if let Some(actions) = with_state_mut(|st| {
+                    let mut acts = Vec::new();
+                    st.tracking_mouse = false;
+                    if st.hover != CornerHoverTarget::None {
+                        st.hover = CornerHoverTarget::None;
+                        if let Some(draw) = st.prepare_redraw_timer() {
+                            acts.push(Win32Action::LayeredDraw(draw));
                         }
                     }
-                });
+                    acts
+                }) {
+                    execute_actions(actions);
+                }
                 0
             }
             WM_LBUTTONDOWN => {
                 let cx = (lparam & 0xffff) as i16 as f32;
                 let cy = ((lparam >> 16) & 0xffff) as i16 as f32;
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let lx = cx / st.timer_dpi_scale;
-                        let ly = cy / st.timer_dpi_scale;
-                        let target = hit_test_corner_logical(lx, ly);
-                        let mut cur: POINT = zeroed();
-                        GetCursorPos(&mut cur);
-                        let mut wr: RECT = zeroed();
-                        GetWindowRect(hwnd, &mut wr);
-                        st.drag = Some(DragState {
-                            start_cursor: cur,
-                            offset_x: cur.x - wr.left,
-                            offset_y: cur.y - wr.top,
-                            dragging: false,
-                            pressed_target: target,
-                        });
-                        SetCapture(hwnd);
-                    }
-                });
+                if let Some(actions) = with_state_mut(|st| {
+                    let lx = cx / st.timer_dpi_scale;
+                    let ly = cy / st.timer_dpi_scale;
+                    let target = hit_test_corner_logical(lx, ly);
+                    let mut cur: POINT = zeroed();
+                    GetCursorPos(&mut cur);
+                    let mut wr: RECT = zeroed();
+                    GetWindowRect(hwnd, &mut wr);
+                    st.drag = Some(DragState {
+                        start_cursor: cur,
+                        offset_x: cur.x - wr.left,
+                        offset_y: cur.y - wr.top,
+                        dragging: false,
+                        pressed_target: target,
+                    });
+                    vec![Win32Action::SetCapture { hwnd }]
+                }) {
+                    execute_actions(actions);
+                }
                 0
             }
             WM_LBUTTONUP => {
                 let cx = (lparam & 0xffff) as i16 as f32;
                 let cy = ((lparam >> 16) & 0xffff) as i16 as f32;
-                ReleaseCapture();
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        if let Some(drag) = st.drag.take() {
-                            if drag.dragging {
-                                let pos = st.timer_pos;
-                                st.desktop.timer_position = Some(pos);
-                                st.redraw_timer();
-                                if st.desktop.always_on_top {
-                                    st.apply_z_order();
-                                }
-                                (st.on_event)(OverlayCallback::TimerPositionSaved(pos));
-                            } else {
-                                let lx = cx / st.timer_dpi_scale;
-                                let ly = cy / st.timer_dpi_scale;
-                                let release_target = hit_test_corner_logical(lx, ly);
-                                if release_target == drag.pressed_target {
-                                    match release_target {
-                                        CornerHoverTarget::ToggleBtn => {
-                                            (st.on_event)(OverlayCallback::Command(
-                                                "start-stop".into(),
-                                            ));
-                                        }
-                                        CornerHoverTarget::ResetBtn => {
-                                            (st.on_event)(OverlayCallback::Command(
-                                                "reset".into(),
-                                            ));
-                                        }
-                                        CornerHoverTarget::SettingsBtn => {
-                                            (st.on_event)(OverlayCallback::OpenSettings);
-                                        }
-                                        _ => {}
+                if let Some(actions) = with_state_mut(|st| {
+                    let mut acts = vec![Win32Action::ReleaseCapture];
+                    if let Some(drag) = st.drag.take() {
+                        if drag.dragging {
+                            let pos = st.timer_pos;
+                            st.desktop.timer_position = Some(pos);
+                            if let Some(draw) = st.prepare_redraw_timer() {
+                                acts.push(Win32Action::LayeredDraw(draw));
+                            }
+                            if st.desktop.always_on_top {
+                                acts.push(st.z_order_action());
+                            }
+                            acts.push(Win32Action::Callback {
+                                on_event: Arc::clone(&st.on_event),
+                                event: OverlayCallback::TimerPositionSaved(pos),
+                            });
+                        } else {
+                            let lx = cx / st.timer_dpi_scale;
+                            let ly = cy / st.timer_dpi_scale;
+                            let release_target = hit_test_corner_logical(lx, ly);
+                            if release_target == drag.pressed_target {
+                                let cb_event = match release_target {
+                                    CornerHoverTarget::ToggleBtn => {
+                                        Some(OverlayCallback::Command("start-stop".into()))
                                     }
+                                    CornerHoverTarget::ResetBtn => {
+                                        Some(OverlayCallback::Command("reset".into()))
+                                    }
+                                    CornerHoverTarget::SettingsBtn => {
+                                        Some(OverlayCallback::OpenSettings)
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(event) = cb_event {
+                                    acts.push(Win32Action::Callback {
+                                        on_event: Arc::clone(&st.on_event),
+                                        event,
+                                    });
                                 }
                             }
                         }
                     }
-                });
+                    acts
+                }) {
+                    execute_actions(actions);
+                }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                if let Some(actions) = with_state_mut(|st| {
+                    let mut acts = Vec::new();
+                    if let Some(drag) = st.drag.take() {
+                        if drag.dragging {
+                            let pos = st.timer_pos;
+                            st.desktop.timer_position = Some(pos);
+                            if let Some(draw) = st.prepare_redraw_timer() {
+                                acts.push(Win32Action::LayeredDraw(draw));
+                            }
+                            if st.desktop.always_on_top {
+                                acts.push(st.z_order_action());
+                            }
+                            acts.push(Win32Action::Callback {
+                                on_event: Arc::clone(&st.on_event),
+                                event: OverlayCallback::TimerPositionSaved(pos),
+                            });
+                        }
+                    }
+                    acts
+                }) {
+                    execute_actions(actions);
+                }
                 0
             }
             WM_LBUTTONDBLCLK => {
                 let cx = (lparam & 0xffff) as i16 as f32;
                 let cy = ((lparam >> 16) & 0xffff) as i16 as f32;
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow_mut().as_mut() {
-                        let lx = cx / st.timer_dpi_scale;
-                        let ly = cy / st.timer_dpi_scale;
-                        let target = hit_test_corner_logical(lx, ly);
-                        if target == CornerHoverTarget::Pill {
-                            (st.on_event)(OverlayCallback::OpenSettings);
-                        }
+                if let Some(actions) = with_state_mut(|st| {
+                    let lx = cx / st.timer_dpi_scale;
+                    let ly = cy / st.timer_dpi_scale;
+                    let target = hit_test_corner_logical(lx, ly);
+                    if target == CornerHoverTarget::Pill {
+                        vec![Win32Action::Callback {
+                            on_event: Arc::clone(&st.on_event),
+                            event: OverlayCallback::OpenSettings,
+                        }]
+                    } else {
+                        Vec::new()
                     }
-                });
+                }) {
+                    execute_actions(actions);
+                }
                 0
             }
             WM_RBUTTONUP => {
-                STATE.with(|cell| {
-                    if let Some(st) = cell.borrow().as_ref() {
-                        st.show_native_context_menu();
-                    }
-                });
+                if let Some(snap) = with_state(|st| st.context_menu_snapshot()) {
+                    execute_actions(vec![Win32Action::ShowContextMenu(snap)]);
+                }
                 0
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1153,7 +1512,7 @@ mod imp {
         initial: OverlayStateUpdate,
         cmd_rx: mpsc::Receiver<OverlayCmd>,
         ready_tx: mpsc::Sender<(usize, Vec<DisplayInfo>)>,
-        on_event: Box<dyn Fn(OverlayCallback)>,
+        on_event: Arc<dyn Fn(OverlayCallback)>,
     ) {
         unsafe {
             let hinst: HINSTANCE = GetModuleHandleW(null());
@@ -1264,17 +1623,28 @@ mod imp {
                 notify_icon_added: false,
             };
 
-            state.redraw_bar(true);
-            state.redraw_timer();
-            state.sync_anim_timer();
-
-            ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
-            ShowWindow(timer_hwnd, SW_SHOWNOACTIVATE);
+            let mut init_actions = Vec::new();
+            if let Some(draw) = state.prepare_redraw_bar(true) {
+                init_actions.push(Win32Action::LayeredDraw(draw));
+            }
+            if let Some(draw) = state.prepare_redraw_timer() {
+                init_actions.push(Win32Action::LayeredDraw(draw));
+            }
+            state.push_anim_timer_actions(&mut init_actions);
             let insert_after = if state.desktop.always_on_top {
                 HWND_TOPMOST
             } else {
                 HWND_NOTOPMOST
             };
+
+            STATE.with(|cell| {
+                *cell.borrow_mut() = Some(state);
+            });
+
+            execute_actions(init_actions);
+
+            ShowWindow(bar_hwnd, SW_SHOWNOACTIVATE);
+            ShowWindow(timer_hwnd, SW_SHOWNOACTIVATE);
             SetWindowPos(
                 bar_hwnd,
                 insert_after,
@@ -1294,10 +1664,6 @@ mod imp {
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
 
-            STATE.with(|cell| {
-                *cell.borrow_mut() = Some(state);
-            });
-
             let _ = ready_tx.send((bar_hwnd as usize, displays));
 
             let mut msg: MSG = zeroed();
@@ -1307,7 +1673,9 @@ mod imp {
             }
 
             STATE.with(|cell| {
-                *cell.borrow_mut() = None;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
             });
         }
     }
@@ -1353,3 +1721,20 @@ mod imp {
 }
 
 pub use imp::NativeOverlayHandle;
+
+#[cfg(test)]
+mod tests {
+    use super::scale_drag_offset_on_dpi_change;
+
+    #[test]
+    fn drag_offset_scales_proportionally_across_dpi_monitors() {
+        // 100% -> 150%: center grab (110, 25) scales to (165, 38)
+        assert_eq!(scale_drag_offset_on_dpi_change(110, 25, 1.0, 1.5), (165, 38));
+        // 150% -> 100%: center grab (165, 38) scales back to (110, 25)
+        assert_eq!(scale_drag_offset_on_dpi_change(165, 38, 1.5, 1.0), (110, 25));
+        // 100% -> 200%: clamps within new window dimensions (440x100 -> max 439x99)
+        assert_eq!(scale_drag_offset_on_dpi_change(250, 60, 1.0, 2.0), (439, 99));
+        // Negative offset clamps to 0
+        assert_eq!(scale_drag_offset_on_dpi_change(-10, -5, 1.0, 1.25), (0, 0));
+    }
+}
