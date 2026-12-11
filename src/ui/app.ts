@@ -757,6 +757,7 @@ export class VisualBarTimerApp {
         case 'r':
         case 'R':
           e.preventDefault();
+          if (e.repeat) break;
           if (e.shiftKey) {
             if (this.tauriMode) {
               this.runTauriAction(tauriPressAllReset());

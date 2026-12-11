@@ -501,12 +501,12 @@ export class TimerEngine {
   /**
    * リセットボタン短押し
    * - 通常モード: カウントダウン計測中・一時停止中・完了アラーム中は設定時間の最初（待機画面）へ戻る。
-   *   待機画面（時間設定済み）やカウントアップ計測中・一時停止中・上限アラーム中は初期画面 (00M00S) へ戻る。
+   *   待機画面（時間設定済み）では設定時間を保持したまま維持する（00M00S へのクリアはオールリセットのみ）。
+   *   カウントアップ計測中・一時停止中・上限アラーム中は初期画面 (00M00S) へ戻る。
    * - リピートモード: 1つ前の操作画面に戻る（計測中・一時停止中・アラーム中は設定確定画面へ戻る）
    */
   public pressReset(): boolean {
     switch (this.state) {
-      case 'normal-set':
       case 'normal-countup-run':
       case 'normal-countup-pause': {
         this.normalSetSeconds = 0;
@@ -516,6 +516,10 @@ export class TimerEngine {
         this.state = 'normal-idle';
         this.emit({ type: 'button-beep' });
         return true;
+      }
+
+      case 'normal-set': {
+        return false;
       }
 
       case 'normal-countdown-run':

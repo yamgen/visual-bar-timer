@@ -225,7 +225,7 @@ describe('TimerEngine - 通常計測モード', () => {
     expect(engine.getSnapshot().displaySeconds).toBe(0);
   });
 
-  it('カウントダウン一時停止中のリセットで00M00Sではなく元の設定時間に戻り、再度のリセットまたはオールリセットで00M00Sに戻る', () => {
+  it('カウントダウン一時停止中のリセットで00M00Sではなく元の設定時間に戻り、待機画面の短押しでは保持・オールリセットでのみ00M00Sに戻る', () => {
     const clock = new FakeClock();
     const engine = new TimerEngine({ volume: 'high', halfNotifyEnabled: true }, clock);
     const events: EngineEvent[] = [];
@@ -253,8 +253,15 @@ describe('TimerEngine - 通常計測モード', () => {
     expect(afterReset.barProgress).toBe(1);
     expect(afterReset.remainingMs).toBe(5 * 60 * 1000);
 
+    // 待機画面 (normal-set) でさらに短押しリセットしても設定時間 (05M00S) を保持する
+    expect(engine.pressReset()).toBe(false);
+    expect(engine.getSnapshot().state).toBe('normal-set');
+    expect(engine.getSnapshot().displayMinutes).toBe(5);
+    expect(engine.getSnapshot().displaySeconds).toBe(0);
+
     // そのまま再スタートすると最初からカウントダウンされ、半分通知も再発火する
     engine.pressStartStop();
+    expect(engine.getSnapshot().state).toBe('normal-countdown-run');
     clock.advance(150_000);
     engine.tick();
     expect(engine.getSnapshot().displayMinutes).toBe(2);
@@ -269,15 +276,18 @@ describe('TimerEngine - 通常計測モード', () => {
     expect(engine.getSnapshot().displaySeconds).toBe(0);
     expect(engine.getSnapshot().litBars).toBe(0);
 
-    // 待機画面 (normal-set) でリセット（短押し）すると 00M00S へ戻る
+    // 待機画面 (normal-set) からの 00M00S クリアはオールリセット（長押し / Shift+R）で行う
     engine.setNormalTimeDirectly(3 * 60);
     expect(engine.getSnapshot().state).toBe('normal-set');
-    expect(engine.pressReset()).toBe(true);
+    expect(engine.pressReset()).toBe(false);
+    expect(engine.getSnapshot().state).toBe('normal-set');
+    expect(engine.getSnapshot().displayMinutes).toBe(3);
+    expect(engine.pressAllReset()).toBe(true);
     expect(engine.getSnapshot().state).toBe('normal-idle');
     expect(engine.getSnapshot().displayMinutes).toBe(0);
   });
 
-  it('カウントダウン完了アラーム中のリセットでもアラーム停止して元の設定時間に戻り、カウントアップ一時停止中のリセットは00M00Sに戻る', () => {
+  it('カウントダウン完了アラーム中・自動終了後のリセットでも元の設定時間を保持してカウントダウン再開でき、カウントアップ一時停止中のリセットは00M00Sに戻る', () => {
     const clock = new FakeClock();
     const engine = new TimerEngine({ volume: 'high' }, clock);
     const events: EngineEvent[] = [];
@@ -297,8 +307,23 @@ describe('TimerEngine - 通常計測モード', () => {
     expect(engine.getSnapshot().displaySeconds).toBe(0);
     expect(engine.getSnapshot().litBars).toBe(20);
 
-    // 待機画面からクリアしてカウントアップ開始 → 一時停止 → リセットで 00M00S へ戻る
-    engine.pressReset();
+    // 完了後に停止を押さず10秒経過して自動復帰したあと短押しリセットしても 01M00S を保持し、スタートでカウントダウンになる
+    engine.pressStartStop();
+    clock.advance(60_000);
+    engine.tick();
+    expect(engine.getSnapshot().state).toBe('normal-alarm-cd');
+    clock.advance(ALARM_COMPLETE_MS);
+    engine.tick();
+    expect(engine.getSnapshot().state).toBe('normal-set');
+
+    expect(engine.pressReset()).toBe(false);
+    expect(engine.getSnapshot().state).toBe('normal-set');
+    expect(engine.getSnapshot().displayMinutes).toBe(1);
+    engine.pressStartStop();
+    expect(engine.getSnapshot().state).toBe('normal-countdown-run');
+
+    // オールリセットで 00M00S へクリアしてカウントアップ開始 → 一時停止 → リセットで 00M00S へ戻る
+    engine.pressAllReset();
     expect(engine.getSnapshot().state).toBe('normal-idle');
     engine.pressStartStop();
     clock.advance(25_000);

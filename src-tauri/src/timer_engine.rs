@@ -472,9 +472,7 @@ impl TimerEngine {
 
     pub fn press_reset(&mut self) -> (bool, Vec<EngineEvent>) {
         match self.state {
-            TimerStateKind::NormalSet
-            | TimerStateKind::NormalCountupRun
-            | TimerStateKind::NormalCountupPause => {
+            TimerStateKind::NormalCountupRun | TimerStateKind::NormalCountupPause => {
                 self.normal_set_seconds = 0;
                 self.accumulated_elapsed_ms = 0.0;
                 self.half_notified = false;
@@ -482,6 +480,7 @@ impl TimerEngine {
                 self.state = TimerStateKind::NormalIdle;
                 (true, vec![EngineEvent::ButtonBeep])
             }
+            TimerStateKind::NormalSet => (false, Vec::new()),
             TimerStateKind::NormalCountdownRun | TimerStateKind::NormalCountdownPause => {
                 self.accumulated_elapsed_ms = 0.0;
                 self.half_notified = false;
@@ -1132,5 +1131,46 @@ mod tests {
         clock.advance(20_000.0);
         engine.tick();
         assert_eq!(engine.get_snapshot().state, TimerStateKind::RepeatDoneAlarm);
+    }
+
+    #[test]
+    fn short_reset_keeps_countdown_time_even_after_alarm_auto_return() {
+        let clock = FakeClock::new();
+        let mut engine = TimerEngine::with_clock(
+            Some(PersistedTimerState {
+                volume: VolumeLevel::High,
+                ..Default::default()
+            }),
+            Box::new(clock.clone()),
+        );
+
+        engine.set_normal_time_directly(60);
+        engine.press_start_stop();
+        clock.advance(60_000.0);
+        engine.tick();
+        assert_eq!(engine.get_snapshot().state, TimerStateKind::NormalAlarmCd);
+
+        // Let alarm finish automatically without pressing Stop -> returns to NormalSet (01:00)
+        clock.advance(ALARM_COMPLETE_MS as f64);
+        engine.tick();
+        assert_eq!(engine.get_snapshot().state, TimerStateKind::NormalSet);
+        assert_eq!(engine.get_snapshot().display_minutes, 1);
+
+        // Short reset on NormalSet keeps 01:00 instead of clearing to 00:00 (countup)
+        let (changed, evs) = engine.press_reset();
+        assert!(!changed);
+        assert!(evs.is_empty());
+        assert_eq!(engine.get_snapshot().state, TimerStateKind::NormalSet);
+        assert_eq!(engine.get_snapshot().display_minutes, 1);
+
+        // Pressing start starts countdown (not countup)
+        engine.press_start_stop();
+        assert_eq!(engine.get_snapshot().state, TimerStateKind::NormalCountdownRun);
+
+        // All-reset clears to 00:00 (NormalIdle)
+        let (changed, _) = engine.press_all_reset();
+        assert!(changed);
+        assert_eq!(engine.get_snapshot().state, TimerStateKind::NormalIdle);
+        assert_eq!(engine.get_snapshot().display_minutes, 0);
     }
 }
